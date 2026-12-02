@@ -41,3 +41,4 @@ The installer places each skill **flat** at `~/.claude/skills/<skill-name>/`, an
 | Skill | Command | Purpose |
 |-------|---------|---------|
 | `clean-up` | `/paf:clean-up` | After the MR/PR is merged: switch to the base branch, pull it, and delete the feature branch |
+| `upgrade-issue-to-paf` | `/paf:upgrade-issue-to-paf` | Bring an existing issue up to PAF quality by appending PAF content after the author's untouched description |

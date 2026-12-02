@@ -2,9 +2,8 @@
 #
 # paf-vcs — provider-agnostic VCS adapter for PAF.
 #
-# The three orchestrator skills (create-issue, implement-issue, check-out) call
-# this adapter instead of `gh`/`glab` directly, so PAF works on both GitHub and
-# GitLab projects without any per-skill provider branching.
+# The PAF skills call this adapter instead of `gh`/`glab` directly, so PAF works
+# on both GitHub and GitLab projects without any per-skill provider branching.
 #
 # Provider detection is automatic, per project, from the git `origin` remote:
 #   github.com, ssh.github.com    -> gh (GitHub CLI)
@@ -24,6 +23,7 @@
 #   paf-vcs create-issue --title <t> [--label <l> ...]        (body on stdin)
 #   paf-vcs view-issue <id>
 #   paf-vcs comment-issue <id>                                 (message on stdin)
+#   paf-vcs edit-issue <id> --append                           (appendix on stdin)
 #   paf-vcs list-labels
 #   paf-vcs create-change-request --base <branch> --title <t>  (body on stdin)
 #
@@ -32,6 +32,11 @@
 # output — for a GitLab merge request, the MR URL only, since the API response
 # echoes the whole description. Every other verb passes the provider CLI's
 # output through as-is.
+#
+# `edit-issue --append` reads the issue's current description itself, from the
+# provider's JSON, and writes back that description byte for byte, a blank
+# line, then the appendix — neither CLI can append, so the whole description is
+# replaced, and the caller never retypes the original text.
 
 set -euo pipefail
 
@@ -138,6 +143,25 @@ if type(iid) is not int or iid <= 0:
 if not isinstance(url, str) or not url or any(c.isspace() for c in url):
     sys.exit(1)
 sys.stdout.write("NUMBER=%d\nURL=%s\n---\n%s\n" % (iid, url, url))'
+
+# Reads the issue JSON on stdin and prints its description (the field named in
+# argv[1]) byte for byte, then a blank line and the appendix from
+# PAF_VCS_APPENDIX; an empty or null description gets the appendix alone.
+# Exits 1 when the JSON or the field is missing or malformed.
+APPEND_PY='import json, os, sys
+try:
+    issue = json.loads(sys.stdin.buffer.read())
+except ValueError:
+    sys.exit(1)
+if not isinstance(issue, dict) or sys.argv[1] not in issue:
+    sys.exit(1)
+body = issue[sys.argv[1]]
+if body is None:
+    body = ""
+if not isinstance(body, str):
+    sys.exit(1)
+body = body.encode("utf-8")
+sys.stdout.buffer.write(body + (b"\n\n" if body else b"") + os.environb[b"PAF_VCS_APPENDIX"])'
 
 # Create a GitLab MR through glab's direct API call to gitlab.com. Unlike
 # `glab mr create`, `glab api --hostname` never resolves the git remotes.
@@ -296,6 +320,46 @@ cmd_comment_issue() {
   fi
 }
 
+cmd_edit_issue() {
+  local id="" append=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --append) append=1; shift ;;
+      -*) err "edit-issue: unknown flag '$1'" ;;
+      *) [ -z "$id" ] || err "edit-issue: unexpected argument '$1'"; id="$1"; shift ;;
+    esac
+  done
+  [ -n "$id" ] || err "edit-issue: issue id is required"
+  [ "$append" -eq 1 ] || err "edit-issue: --append is required (appending to the description is the only edit)"
+  local appendix
+  appendix="$(read_stdin edit-issue)"
+  [ -n "$appendix" ] || err "edit-issue: nothing to append on stdin"
+  local provider
+  provider="$(resolve_provider)"
+
+  local repo="" view field
+  if [ "$provider" = "gh" ]; then
+    view="$(gh issue view "$id" --json body </dev/null)"
+    field="body"
+  else
+    repo="$(glab_repo)"
+    view="$(glab issue view -R "$repo" "$id" --output json </dev/null)"
+    field="description"
+  fi
+  # The trailing `x` keeps any trailing newlines of the description, which `$(…)` would strip.
+  local body
+  body="$(printf '%s' "$view" | PAF_VCS_APPENDIX="$appendix" python3 -I -c "$APPEND_PY" "$field" && printf x)" \
+    || err "edit-issue: could not read the issue's ${field} from the provider output; nothing was changed."
+  body="${body%x}"
+
+  if [ "$provider" = "gh" ]; then
+    printf '%s' "$body" | gh issue edit "$id" --body-file -
+  else
+    # glab 1.97.0 has no description-file flag, so the description goes on argv.
+    glab issue update -R "$repo" "$id" --description "$body" </dev/null
+  fi
+}
+
 cmd_list_labels() {
   local provider
   provider="$(resolve_provider)"
@@ -336,7 +400,7 @@ cmd_create_change_request() {
 }
 
 usage() {
-  err "usage: paf-vcs <verb> [args...] — verbs: provider, auth-status, create-issue, view-issue, comment-issue, list-labels, create-change-request"
+  err "usage: paf-vcs <verb> [args...] — verbs: provider, auth-status, create-issue, view-issue, comment-issue, edit-issue, list-labels, create-change-request"
 }
 
 main() {
@@ -349,9 +413,10 @@ main() {
     create-issue) cmd_create_issue "$@" ;;
     view-issue) cmd_view_issue "$@" ;;
     comment-issue) cmd_comment_issue "$@" ;;
+    edit-issue) cmd_edit_issue "$@" ;;
     list-labels) cmd_list_labels ;;
     create-change-request) cmd_create_change_request "$@" ;;
-    *) err "unknown verb '$verb' — verbs: provider, auth-status, create-issue, view-issue, comment-issue, list-labels, create-change-request" ;;
+    *) err "unknown verb '$verb' — verbs: provider, auth-status, create-issue, view-issue, comment-issue, edit-issue, list-labels, create-change-request" ;;
   esac
 }
 
