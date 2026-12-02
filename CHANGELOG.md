@@ -5,6 +5,20 @@ All notable changes to PAF are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.40.0] - 2026-12-02
+
+### Added
+
+- `/paf:upgrade-issue-to-paf <n>` brings an existing, hand-written issue up to PAF quality without
+  touching the author's text: it appends acceptance criteria (only when the issue has none) and a
+  `## For implementation agent` section, validated by `issue-validator`, so `/paf:implement-issue`
+  treats the result as a PAF issue. Its cost goes into the issue's ledger and is totalled by
+  `/paf:check-out`. `paf-vcs` gains `edit-issue <n> --append`, which writes the issue's current
+  description back unchanged with the new sections after it, on GitHub and GitLab (#172).
+- A repository-internal `/release` skill for PAF development: it writes one changelog section and
+  one version bump for everything merged since the last release, pushes it on `develop`, and
+  reinstalls PAF. It is not installed into `~/.claude` (#170).
+
 ## [0.39.0] - 2026-11-24
 
 ### Changed
