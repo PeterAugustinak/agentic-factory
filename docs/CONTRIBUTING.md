@@ -42,9 +42,11 @@ Invoke after install: `/skill-name`
 
 ## Versioning and the changelog
 
-Bumping `VERSION` and writing the `CHANGELOG.md` entry is a **manual release step**. It is
-deliberately not automated inside `check-out`: that skill is project-agnostic, whereas this
-versioning scheme is PAF-specific, so building it in would break `check-out` on every other project.
+Bumping `VERSION` and writing the `CHANGELOG.md` entry is done by the internal `/release` skill
+(`.claude/skills/release/SKILL.md`), used only when developing PAF itself and never installed by
+`scripts/install.sh`. It is deliberately not built into `check-out`: that skill is project-agnostic,
+whereas this versioning scheme is PAF-specific, so building it in would break `check-out` on every
+other project.
 
 There is **one version per release**, not per PR. Feature PRs do not touch `VERSION` or
 `CHANGELOG.md`. At release, every PR merged since the last version goes into a single dated
