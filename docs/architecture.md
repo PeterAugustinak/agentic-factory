@@ -201,7 +201,7 @@ A record contains no step-by-step flow, no output format, and no command line.
 
 **Posted text is never retyped**
 
-- **Decision:** Text whose exact bytes matter is posted from a file, never retyped by the model after the fact. There is one such text: the MR/PR cost section, which must be the cost helper's output verbatim; how `check-out` builds and posts that file is its step 7 (`skills/paf-check-out/SKILL.md`). Only the main thread touches this file; agents receive content inline, or — the code reviewers — through the review input file, and the convention suggester through its own input file (§4, Input delivery). `create-issue` posts its body straight from a heredoc.
+- **Decision:** Text whose exact bytes matter is never retyped by the model after the fact. There are two such texts. The MR/PR cost section, which must be the cost helper's output verbatim, is posted from a file; how `check-out` builds and posts that file is its step 7 (`skills/paf-check-out/SKILL.md`). The original description of an issue `upgrade-issue-to-paf` upgrades is never handled by the model at all: `paf-vcs edit-issue --append` reads it from the provider and writes it back itself (**Append-only upgrade of an existing issue**, §5). Only the main thread touches this file; agents receive content inline, or — the code reviewers — through the review input file, and the convention suggester through its own input file (§4, Input delivery). `create-issue` posts its body straight from a heredoc.
 - **Why:** A heredoc retyped in a later turn can differ from its source. `create-issue` has no approval gate whose approved text a file would have to preserve.
 - **Source:** PAF design choice; no external source.
 
@@ -233,7 +233,7 @@ A record contains no step-by-step flow, no output format, and no command line.
 
 **Three skill kinds: setup, core, helper**
 
-- **Decision:** Every PAF skill is one of three kinds. **Setup** — `init`, run once per repository before the pipeline. **Core** — the three main skills above, the end-to-end workflow in their fixed order. **Helper** — a developer-invoked skill for one specific purpose, outside the pipeline; it invokes no agents and does not report cost (§5). The installer lists the skills in these three groups: `init` and the core skills are named in `scripts/install.sh`, and every other installed skill is listed as a helper automatically; no frontmatter field records the kind.
+- **Decision:** Every PAF skill is one of three kinds. **Setup** — `init`, run once per repository before the pipeline. **Core** — the three main skills above, the end-to-end workflow in their fixed order. **Helper** — a developer-invoked skill for one specific purpose, outside the pipeline; a helper that invokes no agents does not report cost, and one that invokes agents reports it like any other skill (§5). The installer lists the skills in these three groups: `init` and the core skills are named in `scripts/install.sh`, and every other installed skill is listed as a helper automatically; no frontmatter field records the kind.
 - **Why:** The main skills and their order do not change (above), so naming them costs no maintenance, and a skill that is neither setup nor core is a helper by elimination. A frontmatter field would be a second place to state what the installer already knows.
 - **Source:** PAF design choice; no external source.
 
@@ -266,6 +266,10 @@ Implemented — see [`docs/skills/implement-issue.md`](skills/implement-issue.md
 #### `check-out`
 
 Implemented — see [`docs/skills/check-out.md`](skills/check-out.md) for the current orchestration diagram and explanation.
+
+#### `upgrade-issue-to-paf`
+
+Implemented — see [`docs/skills/upgrade-issue-to-paf.md`](skills/upgrade-issue-to-paf.md) for the current orchestration diagram and explanation. It is a helper skill, not part of the feature pipeline.
 
 ---
 
@@ -671,7 +675,7 @@ Implemented — see [`docs/skills/check-out.md`](skills/check-out.md) for the cu
 
 **PAF-validated heading**
 
-- **Decision:** The cross-skill contract, defined here: every issue `create-issue` posts carries an agent section headed by a line reading exactly `## For implementation agent`, written by `issue-writer` (`agents/issue-writer.md`). It is `implement-issue`'s signal that PAF already validated the issue. Because the heading is the contract, `issue-writer` never rewords it and `implement-issue` matches the whole line exactly.
+- **Decision:** The cross-skill contract, defined here: every issue `create-issue` posts, and every issue `upgrade-issue-to-paf` upgrades, carries an agent section headed by a line reading exactly `## For implementation agent`, written by `issue-writer` (`agents/issue-writer.md`). It is `implement-issue`'s signal that PAF already validated the issue. Because the heading is the contract, `issue-writer` never rewords it and `implement-issue` matches the whole line exactly.
 - **Why:** A plain CommonMark ATX heading renders on both providers and survives any rendering, so fetching the issue through `paf-vcs` stays a one-liner. The heading stays outside the collapsed block that wraps the section's content (see **Collapsed agent section**), so this holds unchanged.
 - **Source:** PAF design choice. Verified: the non-interactive output of `gh issue view` and of `glab issue view` is the raw issue body (`glab` 1.97.0, empirically against a public gitlab.com issue: the printed body equals the API `description` verbatim).
 
@@ -681,10 +685,23 @@ Implemented — see [`docs/skills/check-out.md`](skills/check-out.md) for the cu
 - **Why:** A human reader sees the short human part at a glance, while `implement-issue` still gets the full raw body and the exact heading line. Both providers render the block collapsed by default with the Markdown inside rendered, and GitLab allows `details` and `summary` past its sanitizer. The earlier ban (#101) rested on GitHub support being unverified; it is now documented. Other raw HTML stays banned because both providers sanitize raw HTML against their own allowlists.
 - **Source:** #167; (41) GitHub collapsed sections; (42) GitLab Flavored Markdown, Collapsible section.
 
+**Append-only upgrade of an existing issue**
+
+- **Decision:** `upgrade-issue-to-paf` brings an existing issue — typically hand-written by someone else — up to PAF quality by running `create-issue`'s draft, validate and resolve pipeline on it and appending the result after the author's description, which is never rewritten, reworded or reordered. The collapsed agent section is always appended. Neither provider CLI can append, so `paf-vcs edit-issue --append` replaces the whole description with the description it has just fetched from the provider's JSON, unchanged, plus the appendix; the model never retypes the original. A finding against the author's text becomes a correction line in the agent section's Context, and a crucial gap in the author's Goal, scope or acceptance criteria is recorded under Open decisions, never asked. An issue that already carries the agent-section heading is left alone. As implemented: `skills/paf-upgrade-issue-to-paf/SKILL.md` and `cmd_edit_issue` in `skills/paf-shared/paf-vcs`.
+- **Why:** `implement-issue` can work on a hand-written issue, but it then validates the issue itself and gets no implementation context; upgrading it first gives it a PAF issue without writing a new one or taking over the author's text. Text the model retyped could differ from the original (Posted text is never retyped, §2), so the adapter, not the model, writes the original back. Rewriting is the only way to answer a question about the author's text, so such questions are not asked.
+- **Source:** #172; (43) `gh issue edit` (`--body`, `--body-file`: set the new body); (44) `glab issue update` (`--description`); (45) GitLab REST API, Issues (`description`, `null` when empty); (46) `gh issue view` (`--json body`).
+- **Accepted risk:** No concurrency check: an edit made to the description between the fetch and the write, a few hundred milliseconds apart inside one `paf-vcs` call, is overwritten. The issue is a finished issue, and concurrent edits were rejected as unrealistic.
+
+**Acceptance criteria added only when the author wrote none**
+
+- **Decision:** When the issue has an acceptance-criteria section — recognised by what it says, whatever its heading, with the rule `implement-issue` uses — those criteria stay the spec unchanged: never modified, extended or asked about, and an uncovered case about them goes under Open decisions. Only when there is none does `upgrade-issue-to-paf` conclude criteria from the issue's content and append a visible `## Acceptance criteria` section before the agent section; crucial questions apply only to these drafted criteria. As implemented: steps 1 and 5 of `skills/paf-upgrade-issue-to-paf/SKILL.md`.
+- **Why:** `implement-issue` stops an issue that carries the agent section but no acceptance criteria, so an upgraded issue must always have them. A gap in an otherwise finished issue is the author's, and `implement-issue` tests against the author's criteria, so it is recorded for the planner rather than silently changing what the work is checked against.
+- **Source:** #172; PAF design choice.
+
 **Heading present**
 
 - **Decision:** `implement-issue` skips the validator and goes to plan mode, which starts from the agent section's Context (and Scope of changes) as a hint of the code area; where the code differs, the plan works from the real code, unreported. The plan builds only what the issue states, plus the issue's open decisions, which it settles against the codebase and lists in their own brief plan part; a must-have item the issue missed is listed in its own plan part and agreed by approving the plan, and only something the code makes impossible stops the run. As implemented: the read and plan steps of `skills/paf-implement-issue/SKILL.md`.
-- **Why:** The issue was already validated in `create-issue`. Re-validating it is redundant, and because same-definition agents are non-deterministic it could "block" an issue `create-issue` had already validated — the recurring validated-then-disabled failure.
+- **Why:** The issue was already validated in `create-issue` or `upgrade-issue-to-paf`. Re-validating it is redundant, and because same-definition agents are non-deterministic it could "block" an issue PAF had already validated — the recurring validated-then-disabled failure.
 - **Source:** PAF design choice; no external source.
 
 **Heading absent**
@@ -733,7 +750,7 @@ Implemented — see [`docs/skills/check-out.md`](skills/check-out.md) for the cu
 
 - **Decision:** Every skill run ends with a single report of the **token cost of that invocation**, except the skills listed here:
   - `init` — a setup and health check run before any feature exists, so there is no issue to key a ledger entry on (below).
-  - helper skills ([Three skill kinds](#human-interception-model)) — they run outside the feature pipeline and invoke no agents, so their cost is near zero and there is no feature to attribute it to.
+  - helper skills that invoke no agents ([Three skill kinds](#human-interception-model)) — they run outside the feature pipeline, so their cost is near zero and there is no feature to attribute it to.
 
   A new skill reports cost by default; exempting one means adding it to this list with its reason.
 - **Why:** Reporting is the default, so an exemption is a deliberate choice that carries its own reason.
@@ -792,7 +809,7 @@ Implemented — see [`docs/skills/check-out.md`](skills/check-out.md) for the cu
 
 **Per-feature cost ledger**
 
-- **Decision:** PAF maintains its own **per-feature cost ledger** that every run of the three main skills — `create-issue`, `implement-issue`, `check-out` — appends its per-invocation cost to.
+- **Decision:** PAF maintains its own **per-feature cost ledger** that every run of the three main skills — `create-issue`, `implement-issue`, `check-out` — and of `upgrade-issue-to-paf` appends its per-invocation cost to.
 - **Why:** A feature spans the three main-skill runs, usually in separate Claude Code sessions, though `implement-issue` and `check-out` in particular often run back-to-back in one; Claude Code has no native cross-session cost aggregation.
 - **Source:** PAF design choice; no external source.
 
@@ -922,3 +939,7 @@ Decisions are grounded in the official Claude Code documentation or an establish
 40. GitLab CLI — `glab api` (`--hostname`, `--input`, `-f`/`-F`). https://docs.gitlab.com/cli/api/
 41. GitHub Docs — Organizing information with collapsed sections (Markdown inside `<details>` is rendered; the block is collapsed unless it carries `open`). https://docs.github.com/en/get-started/writing-on-github/working-with-advanced-formatting/organizing-information-with-collapsed-sections
 42. GitLab Flavored Markdown — Collapsible section (`details` and `summary` are allowed; Markdown inside needs a blank line before and after it). https://docs.gitlab.com/user/markdown/#collapsible-section
+43. GitHub CLI — `gh issue edit` (`-b, --body`: set the new body; `-F, --body-file`, `-` reads standard input). https://cli.github.com/manual/gh_issue_edit
+44. GitLab CLI — `glab issue update` (`-d, --description`; `-R, --repo`). https://docs.gitlab.com/cli/issue/update/
+45. GitLab REST API — Issues (the issue object's `description`; `null` when the issue has none). https://docs.gitlab.com/api/issues/
+46. GitHub CLI — `gh issue view` (`--json` fields, `body` among them). https://cli.github.com/manual/gh_issue_view

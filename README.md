@@ -31,6 +31,7 @@ This installs the skills, agents, and hook into your Claude Code config (`~/.cla
 **Helper skills** (specific purposes):
 
 - `/paf:clean-up` — after the MR/PR is merged: switch to the base branch, pull it, and delete the feature branch
+- `/paf:upgrade-issue-to-paf <issue-number>` — bring an existing issue (for example a hand-written one) up to PAF quality by appending PAF content after the author's untouched description
 
 To remove PAF (skills, agents, hook, and any hook entry an older version left in `settings.json` — nothing else):
 

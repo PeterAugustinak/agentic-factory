@@ -173,7 +173,7 @@ Keep its output, exactly as printed, for the final output (step 8).
 **7. Total the feature and open the MR/PR (skill).**
 The description is posted from a file, and its cost section goes into that file straight from the script's output — never retyped by you, so it stays verbatim. Create a private temporary directory — `python3 -c 'import tempfile; print(tempfile.mkdtemp(prefix="paf-"))'` — and `Write` the filled-in description (below) to `<dir>/pr-description.md`, **without** its cost section.
 
-Then aggregate the whole feature's cost across all three main skills, appending it to that file, and clean up the ledger. `aggregate` first records every run of this feature that stopped without recording its cost (an open marker for this project and feature, in any session) as its own `<skill>-stopped` row, so the total includes it. The shell opens the redirect target before it runs the command, so if the file cannot be opened, `aggregate` never runs and its `--cleanup` cannot delete a ledger whose total went nowhere:
+Then aggregate the whole feature's cost across all its skill runs, appending it to that file, and clean up the ledger. `aggregate` first records every run of this feature that stopped without recording its cost (an open marker for this project and feature, in any session) as its own `<skill>-stopped` row, so the total includes it. The shell opens the redirect target before it runs the command, so if the file cannot be opened, `aggregate` never runs and its `--cleanup` cannot delete a ledger whose total went nowhere:
 
 ```
 { printf '\n'; python3 "${CLAUDE_SKILL_DIR}/../paf-shared/paf-report-cost.py" aggregate \

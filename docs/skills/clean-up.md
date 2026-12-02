@@ -58,7 +58,7 @@ Legend: `[skill]` = work the skill does itself in the main thread. The diagram r
 
 ## Cost
 
-`clean-up` does not report cost. Helper skills are on the exemption list in [`architecture.md` §5](../architecture.md#cost-reporting): they invoke no agents, so their cost is near zero.
+`clean-up` does not report cost. Helper skills that invoke no agents are on the exemption list in [`architecture.md` §5](../architecture.md#cost-reporting): their cost is near zero.
 
 ## Related files
 

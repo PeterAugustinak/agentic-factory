@@ -38,9 +38,13 @@ def is_devnull(fd):
     return stat.S_ISCHR(st.st_mode) and st.st_rdev == os.stat("/dev/null").st_rdev
 
 devnull = is_devnull(0)
-data = sys.stdin.read()
+data = sys.stdin.buffer.read().decode("utf-8")  # bytes, so carriage returns are kept
 with open(os.environ["PAF_STUB_LOG"], "a") as log:
     log.write(json.dumps({"argv": sys.argv[1:], "stdin": data, "stdin_is_devnull": devnull}) + "\\n")
+if sys.argv[1:3] == ["issue", "view"] and "PAF_STUB_VIEW_OUTPUT" in os.environ:
+    # edit-issue reads the issue first: its view call gets its own answer.
+    sys.stdout.write(os.environ["PAF_STUB_VIEW_OUTPUT"])
+    sys.exit(int(os.environ.get("PAF_STUB_VIEW_RC", "0")))
 if sys.argv[1:3] == ["auth", "status"]:
     # An unscoped probe checks every configured instance, so a failing other host fails it.
     if sys.argv[1:] == ["auth", "status"] and os.environ.get("PAF_STUB_OTHER_HOST_FAILS"):
@@ -669,6 +673,116 @@ class GitLabMergeRequestTests(VcsRunner, unittest.TestCase):
                 self.assertNotIn("URL=", proc.stdout)
 
 
+class EditIssueTests(VcsRunner, unittest.TestCase):
+    """edit-issue --append: read the description, write it back unchanged plus the appendix."""
+
+    VIEW_ARGV = {"gh": ["issue", "view", "61", "--json", "body"],
+                 "glab": ["issue", "view", "-R", GLAB_REPO, "61", "--output", "json"]}
+    FIELD = {"gh": "body", "glab": "description"}
+    APPENDIX = "## For implementation agent\n\n<details>\n$(id) `id` 'q' \"d\"\n</details>"
+
+    def edit(self, provider, view, stdin=None, **stub_env):
+        self.use(provider)
+        self.stub_env["PAF_STUB_VIEW_OUTPUT"] = view
+        self.stub_env.update(stub_env)
+        return self.vcs("edit-issue", "61", "--append",
+                        stdin=self.APPENDIX if stdin is None else stdin)
+
+    def view_of(self, provider, description):
+        return json.dumps({self.FIELD[provider]: description, "title": "T"})
+
+    def written(self, provider):
+        """The description the edit call wrote, after the auth probe and the view call."""
+        calls = self.calls()
+        self.assertEqual([c["argv"] for c in calls[:2]], [AUTH_ARGV[provider], self.VIEW_ARGV[provider]])
+        self.assertEqual(len(calls), 3, calls)
+        self.assertTrue(calls[1]["stdin_is_devnull"])
+        argv = calls[2]["argv"]
+        if provider == "gh":
+            self.assertEqual(argv, ["issue", "edit", "61", "--body-file", "-"])
+            return calls[2]["stdin"]
+        self.assertEqual(argv[:-1], ["issue", "update", "-R", GLAB_REPO, "61", "--description"])
+        self.assertTrue(calls[2]["stdin_is_devnull"])
+        return argv[-1]
+
+    def test_the_description_is_kept_byte_for_byte_before_the_appendix(self):
+        for original in (NASTY_BODY, "crlf\r\nline\r\n", "trailing newlines\n\n\n", "ünïcode — ✓", "-"):
+            for provider in ("gh", "glab"):
+                with self.subTest(provider=provider, original=original):
+                    self.fresh()
+                    proc = self.edit(provider, self.view_of(provider, original))
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertEqual(self.written(provider), original + "\n\n" + self.APPENDIX)
+
+    def test_an_empty_or_null_description_gets_the_appendix_alone(self):
+        for original in ("", None):
+            for provider in ("gh", "glab"):
+                with self.subTest(provider=provider, original=original):
+                    self.fresh()
+                    proc = self.edit(provider, self.view_of(provider, original))
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertEqual(self.written(provider), self.APPENDIX)
+
+    def test_trailing_newlines_of_the_appendix_are_stripped(self):
+        proc = self.edit("gh", self.view_of("gh", "orig"), stdin=self.APPENDIX + "\n\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.written("gh"), "orig\n\n" + self.APPENDIX)
+
+    def test_unreadable_view_output_never_edits(self):
+        for provider in ("gh", "glab"):
+            for view in ("not json", "[1]", "{}", json.dumps({self.FIELD[provider]: 3}),
+                         json.dumps({"other": "x"})):
+                with self.subTest(provider=provider, view=view):
+                    self.fresh()
+                    proc = self.edit(provider, view)
+                    self.assertFailed(proc, f"could not read the issue's {self.FIELD[provider]}")
+                    self.assertEqual(len(self.calls()), 2)  # auth probe and view, no edit
+                    self.assertEqual(proc.stdout, "")
+
+    def test_a_failed_view_never_edits_and_keeps_its_status(self):
+        for provider in ("gh", "glab"):
+            with self.subTest(provider=provider):
+                self.fresh()
+                proc = self.edit(provider, self.view_of(provider, "orig"), PAF_STUB_VIEW_RC="5")
+                self.assertEqual(proc.returncode, 5, proc.stderr)
+                self.assertEqual(len(self.calls()), 2)
+
+    def test_the_edit_output_passes_through(self):
+        for provider in ("gh", "glab"):
+            with self.subTest(provider=provider):
+                self.fresh()
+                proc = self.edit(provider, self.view_of(provider, "orig"), PAF_STUB_OUTPUT="edited\n")
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stdout, "edited\n")
+
+    def test_a_failed_edit_keeps_its_status(self):
+        for provider in ("gh", "glab"):
+            with self.subTest(provider=provider):
+                self.fresh()
+                proc = self.edit(provider, self.view_of(provider, "orig"), PAF_STUB_RC="4")
+                self.assertEqual(proc.returncode, 4, proc.stderr)
+
+    def test_an_empty_appendix_is_rejected_before_any_call(self):
+        proc = self.edit("gh", self.view_of("gh", "orig"), stdin="\n\n")
+        self.assertFailed(proc, "edit-issue: nothing to append on stdin")
+        self.assertEqual(self.calls(), [])
+
+    def test_missing_stdin_fails_instead_of_hanging(self):
+        try:
+            primary, replica = os.openpty()
+        except (AttributeError, OSError) as exc:
+            self.skipTest(f"no pty available: {exc}")
+        self.addCleanup(os.close, primary)
+        self.addCleanup(os.close, replica)
+        self.use("gh")
+        proc = subprocess.run(
+            [str(PAF_VCS), "edit-issue", "61", "--append"], cwd=self.repo, stdin=replica,
+            capture_output=True, text=True, env=self.env(), timeout=10,
+        )
+        self.assertFailed(proc, "edit-issue: expected content on stdin")
+        self.assertEqual(self.calls(), [])
+
+
 class FailureTests(VcsRunner, unittest.TestCase):
     def setUp(self):
         super().setUp()
@@ -706,6 +820,12 @@ class FailureTests(VcsRunner, unittest.TestCase):
             (("view-issue", ""), "view-issue: issue id is required"),
             (("comment-issue",), "comment-issue: issue id is required"),
             (("comment-issue", ""), "comment-issue: issue id is required"),
+            (("edit-issue",), "edit-issue: issue id is required"),
+            (("edit-issue", "--append"), "edit-issue: issue id is required"),
+            (("edit-issue", "", "--append"), "edit-issue: issue id is required"),
+            (("edit-issue", "61"), "edit-issue: --append is required"),
+            (("edit-issue", "61", "--append", "--body", "x"), "edit-issue: unknown flag '--body'"),
+            (("edit-issue", "61", "62", "--append"), "edit-issue: unexpected argument '62'"),
         ):
             with self.subTest(args=args):
                 self.assertRejected(args, fragment)
