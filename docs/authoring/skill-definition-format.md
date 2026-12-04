@@ -71,7 +71,7 @@ A skill's material is split by *who reads it and when*:
 
 Shared, side-effectful `gh`/`git` sequences that recur across skills are factored into shared helpers in **`skills/paf-shared/`** and invoked via Bash — not duplicated in each `SKILL.md` and not pushed into agents (`architecture.md` §2).
 
-**`skills/paf-shared/` — cross-skill runtime material.** Reference docs and helper scripts that *every* skill needs at run time (the output-contract parsing rules, the cost-reporting helper, the pricing table) live once in `skills/paf-shared/` and are reached from any skill via `${CLAUDE_SKILL_DIR}/../paf-shared/…`. This keeps them DRY and installed alongside the skills (reachable at run time), which `scripts/` — reserved for the installer and dev utilities — is not. `_shared/` has no `SKILL.md`, so Claude Code does not load it as a skill.
+**`skills/paf-shared/` — cross-skill runtime material.** Reference docs and helper scripts that *every* skill needs at run time (the output-contract parsing rules, the cost-reporting helper, the pricing table) live once in `skills/paf-shared/` and are reached from any skill via `${CLAUDE_SKILL_DIR}/../paf-shared/…`. This keeps them DRY and installed alongside the skills (reachable at run time), which `scripts/` — reserved for the installer and dev utilities — is not. `_shared/` has no `SKILL.md`, so Claude Code does not load it as a skill. A **step core** — steps more than one skill runs, such as `issue-core.md` — lives there too: each `SKILL.md` that runs it reads it directly (one level deep), alongside any rule file it applies, and supplies its paths and skill-specific inputs, so the core holds no `${CLAUDE_SKILL_DIR}` (`architecture.md` §2, Shared issue core).
 
 ---
 
