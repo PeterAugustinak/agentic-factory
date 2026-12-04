@@ -32,6 +32,7 @@ This installs the skills, agents, and hook into your Claude Code config (`~/.cla
 
 - `/paf:clean-up` — after the MR/PR is merged: switch to the base branch, pull it, and delete the feature branch
 - `/paf:create-epic` — turn a discussed topic that spans a whole feature into an epic listing the future issues (a group epic on GitLab, an issue on GitHub)
+- `/paf:create-issues-from-epic <epic-number>` — create every issue an epic lists, in its order, and attach each one to the epic (a child issue on GitLab, a sub-issue on GitHub)
 - `/paf:upgrade-issue-to-paf <issue-number>` — bring an existing issue (for example a hand-written one) up to PAF quality by appending PAF content after the author's untouched description
 
 To remove PAF (skills, agents, hook, and any hook entry an older version left in `settings.json` — nothing else):

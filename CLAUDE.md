@@ -9,8 +9,9 @@ from idea to merge request. It is not an application — it is installed into a 
 config by `scripts/install.sh`. Entry points: the skills in `skills/` — `/paf:init` (repository
 readiness), the three main pipeline skills (`/paf:create-issue`, `/paf:implement-issue`,
 `/paf:check-out`), and the helper skills `/paf:clean-up` (post-merge housekeeping),
-`/paf:upgrade-issue-to-paf` (bring an existing issue up to PAF quality) and
-`/paf:create-epic` (draft and post an epic that lists the future issues) — the
+`/paf:upgrade-issue-to-paf` (bring an existing issue up to PAF quality),
+`/paf:create-epic` (draft and post an epic that lists the future issues) and
+`/paf:create-issues-from-epic` (create and attach every issue an epic lists) — the
 specialist agents in `agents/`, and the
 `PreToolUse` enforcement hook in `hooks/`.
 

@@ -41,6 +41,12 @@ devnull = is_devnull(0)
 data = sys.stdin.buffer.read().decode("utf-8")  # bytes, so carriage returns are kept
 with open(os.environ["PAF_STUB_LOG"], "a") as log:
     log.write(json.dumps({"argv": sys.argv[1:], "stdin": data, "stdin_is_devnull": devnull}) + "\\n")
+api_answers = json.loads(os.environ.get("PAF_STUB_API_RESPONSES", "{}"))
+for endpoint, (answer, answer_rc) in api_answers.items():
+    # The epic verbs make several api calls: each endpoint can get its own answer.
+    if sys.argv[1:2] == ["api"] and endpoint in sys.argv[2:]:
+        sys.stdout.write(answer)
+        sys.exit(answer_rc)
 if sys.argv[1:3] == ["issue", "view"] and "PAF_STUB_VIEW_OUTPUT" in os.environ:
     # edit-issue reads the issue first: its view call gets its own answer.
     sys.stdout.write(os.environ["PAF_STUB_VIEW_OUTPUT"])
@@ -112,6 +118,8 @@ SIMPLE_ARGS = {
 EPIC_ARGS = {
     "check-epic": (),
     "create-epic": ("--title", "T"),
+    "view-epic": ("6",),
+    "add-to-epic": ("6", "42"),
 }
 PROVIDER_VERB_ARGS = {**SIMPLE_ARGS, **EPIC_ARGS}
 
@@ -893,6 +901,224 @@ class CreateEpicTests(VcsRunner, unittest.TestCase):
         self.assertFailed(self.vcs("create-epic", stdin="body"), "create-epic: --title is required")
         self.assertFailed(self.vcs("create-epic", "--title", stdin="body"), "--title requires a value")
         self.assertFailed(self.vcs("create-epic", "--label", "x", stdin="body"), "unknown flag '--label'")
+        self.assertEqual(self.calls(), [])
+
+
+# The endpoints the epic-reading and attaching verbs call, per provider.
+GH_EPIC = "repos/{owner}/{repo}/issues/6"
+GH_SUB_ISSUES_LIST = "repos/{owner}/{repo}/issues/6/sub_issues?per_page=1"
+GH_SUB_ISSUES = "repos/{owner}/{repo}/issues/6/sub_issues"
+GH_ISSUE = "repos/{owner}/{repo}/issues/42"
+GL_EPIC = f"groups/{EPIC_NAMESPACE_ID}/epics/6"
+GL_EPIC_ISSUES_LIST = f"groups/{EPIC_NAMESPACE_ID}/epics/6/issues?per_page=1"
+GL_ISSUE = "projects/g%2Fsub%2Fr/issues/42"
+GL_ATTACH = f"groups/{EPIC_NAMESPACE_ID}/epics/6/issues/9042"
+GH_API = ["api"]
+GL_API = ["api", "--hostname", "gitlab.com"]
+
+
+class EpicVerbRunner(VcsRunner):
+    def run_epic_verb(self, provider, *args, answers=None):
+        """Run an epic verb with each endpoint answering as `answers` says."""
+        self.use(provider, EPIC_ORIGIN if provider == "glab" else None)
+        self.stub_env["PAF_STUB_API_RESPONSES"] = json.dumps(answers or {})
+        return self.vcs(*args)
+
+    def api_calls(self):
+        return [c["argv"] for c in self.calls() if c["argv"][:1] == ["api"]]
+
+
+class ViewEpicTests(EpicVerbRunner, unittest.TestCase):
+    """view-epic: an issue on GitHub, a group epic on GitLab, plus whether it has children."""
+
+    BODY = "## Problem\n\n$(id) `id`\n\n## Planned issues\n\n1. **A** — x\n"
+
+    def view(self, provider, item=None, children="[]", item_rc=0, children_rc=0, epic="6"):
+        if item is None:
+            field = "body" if provider == "gh" else "description"
+            item = json.dumps({"id": 1, "title": "Epic title", field: self.BODY})
+        if provider == "gh":
+            answers = {GH_EPIC: [item, item_rc], GH_SUB_ISSUES_LIST: [children, children_rc]}
+        else:
+            answers = {GL_EPIC: [item, item_rc], GL_EPIC_ISSUES_LIST: [children, children_rc]}
+        return self.run_epic_verb(provider, "view-epic", epic, answers=answers)
+
+    def test_prints_children_flag_title_and_description(self):
+        for provider, calls in (
+            ("gh", [GH_API + [GH_EPIC], GH_API + [GH_SUB_ISSUES_LIST]]),
+            ("glab", [GL_API + [GL_EPIC], GL_API + [GL_EPIC_ISSUES_LIST]]),
+        ):
+            with self.subTest(provider=provider):
+                self.fresh()
+                proc = self.view(provider)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stdout, f"CHILDREN=no\n---\ntitle:\tEpic title\n--\n{self.BODY}")
+                self.assertEqual(self.api_calls(), calls)
+                for call in self.calls():
+                    self.assertTrue(call["stdin_is_devnull"], call)
+
+    def test_an_epic_with_any_attached_issue_reports_children(self):
+        for provider in ("gh", "glab"):
+            with self.subTest(provider=provider):
+                self.fresh()
+                proc = self.view(provider, children=json.dumps([{"id": 5}]))
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertTrue(proc.stdout.startswith("CHILDREN=yes\n---\n"))
+
+    def test_a_missing_description_reads_as_empty(self):
+        proc = self.view("glab", item=json.dumps({"title": "T", "description": None}))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, "CHILDREN=no\n---\ntitle:\tT\n--\n")
+
+    def test_a_github_null_body_reads_as_empty_and_a_non_string_body_is_an_error(self):
+        proc = self.view("gh", item=json.dumps({"title": "T", "body": None}))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, "CHILDREN=no\n---\ntitle:\tT\n--\n")
+        self.fresh()
+        proc = self.view("gh", item=json.dumps({"title": "T", "body": 3}))
+        self.assertFailed(proc, "view-epic: could not read the epic's title and body")
+
+    def test_a_github_pull_request_is_not_an_epic(self):
+        proc = self.view("gh", item=json.dumps({"title": "T", "body": "b", "pull_request": {}}))
+        self.assertFailed(proc, "#6 is a pull request, not an epic issue")
+        self.assertNotIn("CHILDREN=", proc.stdout)
+        self.assertEqual(len(self.api_calls()), 1)
+
+    def test_an_unreadable_epic_is_an_error(self):
+        for label, item in (("not JSON", "<html>"), ("array", "[]"),
+                            ("no title", json.dumps({"description": "d"})),
+                            ("bad description", json.dumps({"title": "T", "description": 3}))):
+            with self.subTest(case=label):
+                self.fresh()
+                proc = self.view("glab", item=item)
+                self.assertFailed(proc, "view-epic: could not read the epic's title")
+                self.assertEqual(len(self.api_calls()), 1)
+
+    def test_an_unreadable_children_list_is_an_error(self):
+        proc = self.view("gh", children=json.dumps({"message": "x"}))
+        self.assertFailed(proc, "could not read the epic's attached issues")
+        self.assertNotIn("CHILDREN=", proc.stdout)
+
+    def test_a_failed_lookup_keeps_its_status_and_shows_the_response(self):
+        proc = self.view("glab", item='{"message":"404 Not found"}', item_rc=3)
+        self.assertEqual(proc.returncode, 3)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn("404 Not found", proc.stderr)
+        self.assertEqual(len(self.api_calls()), 1)
+
+    def test_a_failed_children_lookup_keeps_its_status(self):
+        proc = self.view("gh", children='{"message":"Forbidden"}', children_rc=4)
+        self.assertEqual(proc.returncode, 4)
+        self.assertEqual(proc.stdout, "")
+
+    def test_only_a_plain_number_reaches_the_provider(self):
+        for value in ("0", "6a", "../6", "-6", "6/issues", "", " 6"):
+            with self.subTest(value=value):
+                self.fresh()
+                proc = self.view("gh", epic=value)
+                self.assertFailed(proc, "view-epic: the epic number must be a plain number")
+                self.assertEqual(self.calls(), [])
+
+    def test_exactly_one_argument_is_required(self):
+        self.use("gh")
+        self.assertFailed(self.vcs("view-epic"), "exactly one epic number is required")
+        self.assertFailed(self.vcs("view-epic", "6", "7"), "exactly one epic number is required")
+        self.assertEqual(self.calls(), [])
+
+    def test_a_project_path_gitlab_cannot_have_never_reaches_the_api(self):
+        self.use("glab", "https://gitlab.com/o/r%2Fevil.git")
+        proc = self.vcs("view-epic", "6")
+        self.assertFailed(proc, "not a gitlab.com project path")
+        self.assertEqual(self.api_calls(), [])
+
+
+class AddToEpicTests(EpicVerbRunner, unittest.TestCase):
+    """add-to-epic: a sub-issue on GitHub, a child issue of the group epic on GitLab."""
+
+    def add(self, provider, issue_json=None, issue_rc=0, post="{}", post_rc=0, args=("6", "42")):
+        if issue_json is None:
+            issue_json = json.dumps({"id": 9042, "number": 42, "iid": 42})
+        if provider == "gh":
+            answers = {GH_ISSUE: [issue_json, issue_rc], GH_SUB_ISSUES: [post, post_rc]}
+        else:
+            answers = {GL_ISSUE: [issue_json, issue_rc], GL_ATTACH: [post, post_rc]}
+        return self.run_epic_verb(provider, "add-to-epic", *args, answers=answers)
+
+    def test_github_adds_the_issue_id_as_a_typed_sub_issue(self):
+        proc = self.add("gh")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, "ATTACHED=42\n")
+        self.assertEqual(self.api_calls(), [
+            GH_API + [GH_ISSUE],
+            GH_API + ["--method", "POST", GH_SUB_ISSUES, "-F", "sub_issue_id=9042"],
+        ])
+
+    def test_gitlab_assigns_the_issue_global_id_to_the_group_epic(self):
+        proc = self.add("glab")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, "ATTACHED=42\n")
+        self.assertEqual(self.api_calls(), [
+            GL_API + [GL_ISSUE],
+            GL_API + ["--method", "POST", GL_ATTACH],
+        ])
+        for call in self.calls():
+            self.assertTrue(call["stdin_is_devnull"], call)
+
+    def test_a_failed_issue_lookup_never_attaches(self):
+        for provider in ("gh", "glab"):
+            with self.subTest(provider=provider):
+                self.fresh()
+                proc = self.add(provider, issue_json='{"message":"Not Found"}', issue_rc=1)
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn("Not Found", proc.stderr)
+                self.assertEqual(len(self.api_calls()), 1)
+
+    def test_an_unusable_issue_id_never_attaches(self):
+        for label, issue_json in (("not JSON", "<html>"), ("no id", json.dumps({"iid": 42})),
+                                  ("string id", json.dumps({"id": "9042"})),
+                                  ("zero id", json.dumps({"id": 0})), ("bool id", json.dumps({"id": True}))):
+            with self.subTest(case=label):
+                self.fresh()
+                proc = self.add("glab", issue_json=issue_json)
+                self.assertFailed(proc, "could not read issue #42's id")
+                self.assertNotIn("ATTACHED=", proc.stdout)
+                self.assertEqual(len(self.api_calls()), 1)
+
+    def test_a_rejected_attach_keeps_its_status_and_shows_the_response(self):
+        proc = self.add("glab", post='{"message":"429 Too Many Requests"}', post_rc=1)
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn("429 Too Many Requests", proc.stderr)
+
+    def test_a_rejected_github_attach_keeps_its_status_and_shows_the_response(self):
+        proc = self.add("gh", post='{"message":"Validation Failed"}', post_rc=1)
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn("Validation Failed", proc.stderr)
+        self.assertEqual(len(self.api_calls()), 2)
+
+    def test_a_project_path_gitlab_cannot_have_never_reaches_the_api(self):
+        self.use("glab", "https://gitlab.com/o/r%2Fevil.git")
+        proc = self.vcs("add-to-epic", "6", "42")
+        self.assertFailed(proc, "not a gitlab.com project path")
+        self.assertNotIn("ATTACHED=", proc.stdout)
+        self.assertEqual(self.api_calls(), [])
+
+    def test_only_plain_numbers_reach_the_provider(self):
+        for args, what in ((("6x", "42"), "epic number"), (("6", "42;id"), "issue number"),
+                           (("0", "42"), "epic number"), (("6", "../42"), "issue number")):
+            with self.subTest(args=args):
+                self.fresh()
+                proc = self.add("gh", args=args)
+                self.assertFailed(proc, f"add-to-epic: the {what} must be a plain number")
+                self.assertEqual(self.calls(), [])
+
+    def test_two_arguments_are_required(self):
+        self.use("gh")
+        for args in ((), ("6",), ("6", "42", "43")):
+            with self.subTest(args=args):
+                self.assertFailed(self.vcs("add-to-epic", *args),
+                                  "an epic number and an issue number are required")
         self.assertEqual(self.calls(), [])
 
 
