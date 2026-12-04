@@ -30,17 +30,27 @@
 #   paf-vcs create-change-request --base <branch> --title <t>  (body on stdin)
 #   paf-vcs check-epic
 #   paf-vcs create-epic --title <t>                            (body on stdin)
+#   paf-vcs view-epic <epic>
+#   paf-vcs add-to-epic <epic> <issue>
 #
 # `create-issue`, `create-change-request` and `create-epic` print
 # machine-parseable `NUMBER=<n>` / `URL=<url>` lines, a `---` separator, then
 # the raw provider output — for a GitLab merge request or epic, its URL only,
 # since the API response echoes the whole description. Every other verb passes
-# the provider CLI's output through as-is, except `check-epic`.
+# the provider CLI's output through as-is, except the epic verbs.
 #
 # `check-epic` prints `EPIC=available` or `EPIC=unavailable`: unavailable only
 # when the GitLab namespace is a user's own, or a group whose epics list answers
 # HTTP 403 — the Epics API's "feature not available" status. Any other failure
 # exits non-zero, so it is never mistaken for an unavailable namespace.
+#
+# `view-epic` reads an epic — a group epic of the origin's namespace on GitLab,
+# an issue (never a pull request) on GitHub — and prints `CHILDREN=yes` or
+# `CHILDREN=no` (whether any issue is already attached to it), a `---`
+# separator, a `title:<TAB><title>` line, a `--` line, then its description.
+# `add-to-epic` attaches an issue of the origin's project to the epic — a child
+# issue on GitLab, a sub-issue on GitHub — and prints `ATTACHED=<issue>`. Both
+# take plain numbers only (the epic's iid on GitLab, issue numbers otherwise).
 #
 # `edit-issue --append` reads the issue's current description itself, from the
 # provider's JSON, and writes back that description byte for byte, a blank
@@ -511,7 +521,145 @@ cmd_create_epic() {
   finish_create "$rc" "$output"
 }
 
-VERBS="provider, auth-status, create-issue, view-issue, comment-issue, edit-issue, list-labels, create-change-request, check-epic, create-epic"
+# Reads an epic (GitLab) or issue (GitHub) on stdin and prints `title:<TAB>`,
+# its title, a `--` line and its description (the field named in argv[1]; null
+# reads as empty). Exits 2 for a GitHub pull request, 1 when the JSON, the
+# title or the description is missing or malformed.
+EPIC_VIEW_PY='import json, sys
+try:
+    item = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+if not isinstance(item, dict):
+    sys.exit(1)
+if "pull_request" in item:
+    sys.exit(2)
+title, body = item.get("title"), item.get(sys.argv[1])
+if body is None:
+    body = ""
+if not isinstance(title, str) or not isinstance(body, str):
+    sys.exit(1)
+sys.stdout.write("title:\t%s\n--\n%s\n" % (" ".join(title.splitlines()), body))'
+
+# Reads a JSON list on stdin and prints `yes` when it holds any item, else `no`;
+# exits 1 when it is not a list.
+HAS_ITEMS_PY='import json, sys
+try:
+    items = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+if not isinstance(items, list):
+    sys.exit(1)
+sys.stdout.write("yes\n" if items else "no\n")'
+
+# Reads an issue on stdin and prints its global `id` (not its number or iid);
+# exits 1 when the JSON or a positive integer `id` is missing.
+ISSUE_ID_PY='import json, sys
+try:
+    issue = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+if not isinstance(issue, dict):
+    sys.exit(1)
+iid = issue.get("id")
+if type(iid) is not int or iid <= 0:
+    sys.exit(1)
+sys.stdout.write("%d\n" % iid)'
+
+# Fail unless $3 is a plain positive number, so it can only ever be one path
+# segment of an endpoint. argv: verb, what it is, value.
+require_number() {
+  [[ "$3" =~ ^[1-9][0-9]*$ ]] || err "$1: the $2 must be a plain number; got '$3'."
+}
+
+# Call a provider REST endpoint — through `gh api` (its `{owner}/{repo}`
+# placeholders filled from the current repository) or `glab api --hostname
+# gitlab.com` — and print the response. On failure the response goes to stderr
+# and the CLI's exit status is kept. argv: provider, then the CLI's api args.
+provider_api() {
+  local provider="$1" output rc=0
+  shift
+  if [ "$provider" = "gh" ]; then
+    output="$(gh api "$@" </dev/null)" || rc=$?
+  else
+    output="$(glab api --hostname gitlab.com "$@" </dev/null)" || rc=$?
+  fi
+  if [ "$rc" -ne 0 ]; then
+    printf '%s\n' "$output" >&2
+    exit "$rc"
+  fi
+  printf '%s\n' "$output"
+}
+
+cmd_view_epic() {
+  [ $# -eq 1 ] || err "view-epic: exactly one epic number is required"
+  local epic="$1"
+  require_number view-epic "epic number" "$epic"
+  local provider
+  provider="$(resolve_provider)"
+
+  local item_endpoint children_endpoint field
+  if [ "$provider" = "gh" ]; then
+    item_endpoint="repos/{owner}/{repo}/issues/${epic}"
+    children_endpoint="repos/{owner}/{repo}/issues/${epic}/sub_issues?per_page=1"
+    field="body"
+  else
+    local ns
+    ns="$(glab_namespace_id)" || exit
+    item_endpoint="groups/${ns}/epics/${epic}"
+    children_endpoint="groups/${ns}/epics/${epic}/issues?per_page=1"
+    field="description"
+  fi
+
+  local item view rc=0
+  item="$(provider_api "$provider" "$item_endpoint")" || exit
+  view="$(printf '%s' "$item" | python3 -I -c "$EPIC_VIEW_PY" "$field")" || rc=$?
+  [ "$rc" -ne 2 ] || err "view-epic: #${epic} is a pull request, not an epic issue."
+  [ "$rc" -eq 0 ] || err "view-epic: could not read the epic's title and ${field} from the provider response."
+
+  local children has
+  children="$(provider_api "$provider" "$children_endpoint")" || exit
+  has="$(printf '%s' "$children" | python3 -I -c "$HAS_ITEMS_PY")" \
+    || err "view-epic: could not read the epic's attached issues from the provider response."
+  printf 'CHILDREN=%s\n---\n%s\n' "$has" "$view"
+}
+
+cmd_add_to_epic() {
+  [ $# -eq 2 ] || err "add-to-epic: an epic number and an issue number are required"
+  local epic="$1" issue="$2"
+  require_number add-to-epic "epic number" "$epic"
+  require_number add-to-epic "issue number" "$issue"
+  local provider
+  provider="$(resolve_provider)"
+
+  # Both providers attach by the issue's global id, not its number or iid: look
+  # it up, then POST it to the epic's endpoint (GitHub's takes it as a field).
+  local issue_endpoint attach_endpoint attach_args=()
+  if [ "$provider" = "gh" ]; then
+    issue_endpoint="repos/{owner}/{repo}/issues/${issue}"
+    attach_endpoint="repos/{owner}/{repo}/issues/${epic}/sub_issues"
+  else
+    local project ns
+    project="$(glab_project_id)" || exit
+    ns="$(glab_namespace_id)" || exit
+    issue_endpoint="projects/${project}/issues/${issue}"
+    attach_endpoint="groups/${ns}/epics/${epic}/issues"
+  fi
+  local found id
+  found="$(provider_api "$provider" "$issue_endpoint")" || exit
+  id="$(printf '%s' "$found" | python3 -I -c "$ISSUE_ID_PY")" \
+    || err "add-to-epic: could not read issue #${issue}'s id from the provider response; nothing was attached."
+
+  if [ "$provider" = "gh" ]; then
+    attach_args=(-F "sub_issue_id=${id}")
+  else
+    attach_endpoint="${attach_endpoint}/${id}"
+  fi
+  provider_api "$provider" --method POST "$attach_endpoint" ${attach_args[@]+"${attach_args[@]}"} >/dev/null || exit
+  printf 'ATTACHED=%s\n' "$issue"
+}
+
+VERBS="provider, auth-status, create-issue, view-issue, comment-issue, edit-issue, list-labels, create-change-request, check-epic, create-epic, view-epic, add-to-epic"
 
 usage() {
   err "usage: paf-vcs <verb> [args...] — verbs: ${VERBS}"
@@ -532,6 +680,8 @@ main() {
     create-change-request) cmd_create_change_request "$@" ;;
     check-epic) cmd_check_epic ;;
     create-epic) cmd_create_epic "$@" ;;
+    view-epic) cmd_view_epic "$@" ;;
+    add-to-epic) cmd_add_to_epic "$@" ;;
     *) err "unknown verb '$verb' — verbs: ${VERBS}" ;;
   esac
 }

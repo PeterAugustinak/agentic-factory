@@ -223,7 +223,7 @@ A record contains no step-by-step flow, no output format, and no command line.
 - **Why:** The two CLIs' flag differences are normalised in one place, so the skills stay provider-neutral. `ssh.github.com` and `altssh.gitlab.com` are each provider's documented SSH endpoint on port 443, so an origin cloned through them is the same project (34) (35). `glab` otherwise resolves the project from the git remotes after `~/.ssh/config` is applied, so GitLab's documented alternative-SSH-port setup makes it see `altssh.gitlab.com`, which it does not know, and fail; naming the project removes that dependency on the user's SSH configuration (36). `glab mr create` resolves the git remotes whatever its `-R` or `-H` say, so naming the project does not help it, while `glab api` with `--hostname` consults no remote (37) (40). The project path is URL-encoded because the REST API requires it for namespaced paths (39). The request body is one JSON document, because glab converts some `-f` field values (a title such as `[wip]` becomes a JSON array) (37). The number and URL come from the response's `iid` and `web_url`, not from searching the output for an MR URL, because the response echoes the description, which can itself hold MR-shaped URLs (38). `gh` resolves the project correctly under GitHub's equivalent setup, so it is left as is (verified empirically). A GitLab issue URL is recognised in the `/-/work_items/<n>` form as well as `/-/issues/<n>`, because GitLab now serves issues as work items and redirects `/issues/:iid` to `/work_items/:iid` (generally available in GitLab 18.10) (47), and `glab issue create` was observed printing the `work_items` form; the printed URL is kept as is, since both forms resolve to the same issue. A zero CLI exit with no URL found is reported as "probably created", because the CLI's success means the resource most likely exists and a blind retry would create a duplicate.
 - **Source:** (34) (35) (36) (37) (38) (39) (40) (47). Observed in a real `glab issue create` run that printed a `/-/work_items/<n>` URL. Verified empirically with glab 1.97.0 against a local HTTP server: the request path keeps `%2F`, the JSON body arrives unchanged, piped output is uncoloured JSON, and a non-2xx response exits non-zero with the body on stdout.
 
-#### Shared issue core (`create-issue`)
+#### Shared issue core (`create-issue`, `create-issues-from-epic`)
 
 **Shared steps live in one core file**
 
@@ -243,11 +243,11 @@ A record contains no step-by-step flow, no output format, and no command line.
 - **Why:** The skills docs document the substitution of those variables in skill content and in `allowed-tools` Bash rules only, not in a supporting file read later. A literal `${CLAUDE_SKILL_DIR}` left in the core would not match the skill's substituted `Bash(${CLAUDE_SKILL_DIR}/../paf-shared/paf-vcs *)` rule, and the shell would expand the unset variable to `/../paf-shared/paf-vcs`. A path written in `SKILL.md` arrives substituted (verified empirically: an installed PAF skill's content reaches the model with the absolute path in place), so a command composed from it matches the rule exactly as before. Keeping skill names out of the core lets any skill run it with no per-skill branch.
 - **Source:** (17); empirical check above.
 
-**Only `create-issue` runs the core**
+**`create-issue` and `create-issues-from-epic` run the core**
 
-- **Decision:** `upgrade-issue-to-paf` keeps its own steps and does not use the core.
-- **Why:** Its pipeline differs: it drafts only an appendix, has its own resolve routes, asks only when it drafted the criteria, and appends to an issue instead of creating one.
-- **Source:** #177.
+- **Decision:** `create-issues-from-epic` runs the core as `create-issue` does, supplying the epic's list as its split. `upgrade-issue-to-paf` keeps its own steps and does not use the core.
+- **Why:** `create-issues-from-epic` differs from `create-issue` only in its input, split, epic attachment and cost reporting, so it needs exactly the core's steps; a copy would drift (above). `upgrade-issue-to-paf`'s pipeline differs: it drafts only an appendix, has its own resolve routes, asks only when it drafted the criteria, and appends to an issue instead of creating one.
+- **Source:** #177; #178.
 
 ### Human interception model
 
@@ -300,6 +300,10 @@ Implemented — see [`docs/skills/upgrade-issue-to-paf.md`](skills/upgrade-issue
 #### `create-epic`
 
 Implemented — see [`docs/skills/create-epic.md`](skills/create-epic.md) for the current orchestration diagram and explanation. It is a helper skill, not part of the feature pipeline.
+
+#### `create-issues-from-epic`
+
+Implemented — see [`docs/skills/create-issues-from-epic.md`](skills/create-issues-from-epic.md) for the current orchestration diagram and explanation. It is a helper skill, not part of the feature pipeline.
 
 ---
 
@@ -705,7 +709,7 @@ Implemented — see [`docs/skills/create-epic.md`](skills/create-epic.md) for th
 
 **PAF-validated heading**
 
-- **Decision:** The cross-skill contract, defined here: every issue `create-issue` posts, and every issue `upgrade-issue-to-paf` upgrades, carries an agent section headed by a line reading exactly `## For implementation agent`, written by `issue-writer` (`agents/issue-writer.md`). It is `implement-issue`'s signal that PAF already validated the issue. Because the heading is the contract, `issue-writer` never rewords it and `implement-issue` matches the whole line exactly.
+- **Decision:** The cross-skill contract, defined here: every issue `create-issue` or `create-issues-from-epic` posts, and every issue `upgrade-issue-to-paf` upgrades, carries an agent section headed by a line reading exactly `## For implementation agent`, written by `issue-writer` (`agents/issue-writer.md`). It is `implement-issue`'s signal that PAF already validated the issue. Because the heading is the contract, `issue-writer` never rewords it and `implement-issue` matches the whole line exactly.
 - **Why:** A plain CommonMark ATX heading renders on both providers and survives any rendering, so fetching the issue through `paf-vcs` stays a one-liner. The heading stays outside the collapsed block that wraps the section's content (see **Collapsed agent section**), so this holds unchanged.
 - **Source:** PAF design choice. Verified: the non-interactive output of `gh issue view` and of `glab issue view` is the raw issue body (`glab` 1.97.0, empirically against a public gitlab.com issue: the printed body equals the API `description` verbatim).
 
@@ -731,7 +735,7 @@ Implemented — see [`docs/skills/create-epic.md`](skills/create-epic.md) for th
 **Heading present**
 
 - **Decision:** `implement-issue` skips the validator and goes to plan mode, which starts from the agent section's Context (and Scope of changes) as a hint of the code area; where the code differs, the plan works from the real code, unreported. The plan builds only what the issue states, plus the issue's open decisions, which it settles against the codebase and lists in their own brief plan part; a must-have item the issue missed is listed in its own plan part and agreed by approving the plan, and only something the code makes impossible stops the run. As implemented: the read and plan steps of `skills/paf-implement-issue/SKILL.md`.
-- **Why:** The issue was already validated in `create-issue` or `upgrade-issue-to-paf`. Re-validating it is redundant, and because same-definition agents are non-deterministic it could "block" an issue PAF had already validated — the recurring validated-then-disabled failure.
+- **Why:** The issue was already validated in `create-issue`, `create-issues-from-epic` or `upgrade-issue-to-paf`. Re-validating it is redundant, and because same-definition agents are non-deterministic it could "block" an issue PAF had already validated — the recurring validated-then-disabled failure.
 - **Source:** PAF design choice; no external source.
 
 **Heading absent**
@@ -752,8 +756,41 @@ Implemented — see [`docs/skills/create-epic.md`](skills/create-epic.md) for th
 **Epics drafted by a helper skill**
 
 - **Decision:** `create-epic` is a helper skill that turns a discussed topic spanning a whole feature into an epic: a noun-phrase title, then Problem, Goal, Approach, Core technical decisions, the planned issues in implementation order, and Sources. It has no acceptance criteria and no agent section, and it never creates or links issues. It reuses `issue-writer` and `issue-validator` through an Epic mode and an Epic scope in their definitions instead of adding agents. As implemented: `skills/paf-create-epic/SKILL.md`, and the Epic mode and Epic scope of `agents/issue-writer.md` and `agents/issue-validator.md`.
-- **Why:** It is used rarely and sits outside the pipeline (§2, Three skill kinds). An epic names a topic, not a task, and is never implemented itself — its issues are — so it carries only what a later `create-issue` run needs. The breakdown follows the same INVEST rule as `create-issue`'s split triage, so that run can split as the list does. Drafting and fact-checking are the same skills as for an issue, as with `upgrade-issue-to-paf`, which reuses `issue-writer` the same way.
+- **Why:** It is used rarely and sits outside the pipeline (§2, Three skill kinds). An epic names a topic, not a task, and is never implemented itself — its issues are — so it carries only what the later `create-issues-from-epic` run needs. The breakdown follows the same INVEST rule as `create-issue`'s split triage, so that run can take the list as its split. Drafting and fact-checking are the same skills as for an issue, as with `upgrade-issue-to-paf`, which reuses `issue-writer` the same way.
 - **Source:** #176; (33).
+
+### Issues from an epic (`create-issues-from-epic`)
+
+**A helper skill creates an epic's issues**
+
+- **Decision:** `create-issues-from-epic` is a helper skill that takes an epic's number, reads the epic, and creates every issue its planned-issues list names in one run: the list is the split, its order is the posting order, and its "Depends on" lines become `Depends on #N` link lines. Each part is drafted from the epic's description, its own entry, and the earlier entries with their drafts. Each posted issue is attached to the epic natively. It reports cost with the per-issue ledger split of a `create-issue` split run. As implemented: `skills/paf-create-issues-from-epic/SKILL.md`.
+- **Why:** A separate skill keeps `create-issue` free of epic-specific input handling. The developer confirmed the breakdown with the INVEST rule when the epic was created, so asking again would repeat a settled decision; creating all issues in one run is what lets each be drafted knowing what the earlier ones do. The run is otherwise `create-issue`'s, so it runs the shared core (§2, Shared issue core).
+- **Source:** #178; #176; #177; (33).
+
+**No split confirmation and no step-1 decision gate**
+
+- **Decision:** The run asks no question before drafting. Crucial decisions come only through the core's single question phase; every other open choice goes to an issue's Open decisions.
+- **Why:** The epic's core technical decisions and its list were settled with the developer at epic creation; what an individual issue still leaves open surfaces as a writer `Undecided:` warning or a validator `Uncovered:` blocker, which the core already asks about.
+- **Source:** #178.
+
+**GitLab: child issues through the Epic Issues REST API**
+
+- **Decision:** On GitLab the epic is read with `GET /groups/:id/epics/:epic_iid`, its attached issues are listed with `GET /groups/:id/epics/:epic_iid/issues`, and each posted issue is attached with `POST /groups/:id/epics/:epic_iid/issues/:issue_id`, all through `glab api --hostname gitlab.com` on the origin project's group. `:issue_id` is the issue's global `id`, read first with `GET /projects/:id/issues/:issue_iid`. As implemented: `cmd_view_epic` and `cmd_add_to_epic` in `skills/paf-shared/paf-vcs`.
+- **Why:** `create-epic` creates the epic through the Epics REST API (Epics, above), and the epic's `iid` is what the developer has; the Epics API documents that only the `iid` matches between a legacy epic and its work item, so staying on the same API keeps reading and attaching consistent with creation. The Epic Issues API example shows `:issue_id` is the global `id`, not the `iid` `paf-vcs create-issue` captures, hence the lookup.
+- **Source:** (48); (55); (56).
+- **Accepted risk:** (a) The Epics and Epic Issues REST APIs are deprecated since GitLab 17.0 and planned for removal in API v5; this moves to the Work Items API together with `create-epic`. (b) GitLab may rate-limit adding child items (300 a minute per user, `429`, behind the `work_item_hierarchy_add_children_limits` flag, off by default); a `429` is a failed attach, handled below. (c) Verified against the documentation, not against a live group.
+
+**GitHub: sub-issues through the REST API**
+
+- **Decision:** On GitHub the epic is an issue, read with `GET /repos/{owner}/{repo}/issues/:number` (an answer with a `pull_request` key is refused), its sub-issues are listed with `GET …/issues/:number/sub_issues`, and each posted issue is attached with `POST …/issues/:number/sub_issues` and `sub_issue_id` set to the issue's `id`, read first with the same issue endpoint. All go through `gh api`, with `-F` so the id is sent as a JSON integer. As implemented: `cmd_view_epic` and `cmd_add_to_epic` in `skills/paf-shared/paf-vcs`.
+- **Why:** `sub_issue_id` is the issue's integer `id`, not its number. The CLI's own `--parent` option needs GitHub CLI 2.94.0 or later; the REST endpoint works with any `gh` that has `gh api`, so PAF adds no CLI version requirement.
+- **Source:** (57); (58); (59).
+
+**Re-runs and failed attaches**
+
+- **Decision:** When the epic already has any child issue or sub-issue, the run stops before drafting and posts nothing. When an attach fails after an issue was posted, the issue stays posted, the run attaches the rest, and lists each failed attach with its error for the developer; it never retries or re-posts.
+- **Why:** An epic with attached issues was already (partly) processed, and matching drafted titles against existing issues would be guesswork, so a second set of duplicate issues is the risk to avoid. A posted issue cannot be un-posted, and stopping on one failed attach would leave the later issues unposted for no gain; attaching by hand is one action per listed issue.
+- **Source:** #178.
 
 **High-level epic validation**
 
@@ -866,7 +903,7 @@ Implemented — see [`docs/skills/create-epic.md`](skills/create-epic.md) for th
 
 **Per-feature cost ledger**
 
-- **Decision:** PAF maintains its own **per-feature cost ledger** that every run of the three main skills — `create-issue`, `implement-issue`, `check-out` — and of `upgrade-issue-to-paf` appends its per-invocation cost to. `create-epic` reports its cost but appends to no ledger (**Epic runs are not in a ledger**, below).
+- **Decision:** PAF maintains its own **per-feature cost ledger** that every run of the three main skills — `create-issue`, `implement-issue`, `check-out` — and of `upgrade-issue-to-paf` and `create-issues-from-epic` appends its per-invocation cost to. `create-epic` reports its cost but appends to no ledger (**Epic runs are not in a ledger**, below).
 - **Why:** A feature spans the three main-skill runs, usually in separate Claude Code sessions, though `implement-issue` and `check-out` in particular often run back-to-back in one; Claude Code has no native cross-session cost aggregation.
 - **Source:** PAF design choice; no external source.
 
@@ -1014,3 +1051,8 @@ Decisions are grounded in the official Claude Code documentation or an establish
 52. GitLab CLI — `glab work-items create` (`--type epic --group`, EXPERIMENTAL). https://docs.gitlab.com/cli/work-items/create/
 53. GitLab — Migrate epic APIs to work items (`workItemCreate`; Epics REST API superseded by the Work Items API from GitLab 18.1). https://docs.gitlab.com/api/graphql/epic_work_items_api_migration_guide/
 54. Agent Skills — Best practices: keep references one level deep from `SKILL.md` (Claude may only partially read files referenced from other referenced files); give reference files over 100 lines a table of contents. https://platform.claude.com/docs/en/agents-and-tools/agent-skills/best-practices
+55. GitLab REST API — Epic Issues (deprecated): `POST /groups/:id/epics/:epic_iid/issues/:issue_id` (the example's `issue_id` is the issue's global `id`), `GET /groups/:id/epics/:epic_iid/issues`, rate limit of 300 child items a minute per user with `429 Too Many Requests` behind the `work_item_hierarchy_add_children_limits` flag (disabled by default), deprecated in GitLab 17.0 and planned for removal in API v5. https://docs.gitlab.com/api/epic_issues
+56. GitLab REST API — Issues, single project issue: `GET /projects/:id/issues/:issue_iid` (the response holds both the global `id` and the `iid`). https://docs.gitlab.com/api/issues/#single-project-issue
+57. GitHub REST API — Sub-issues: `POST /repos/{owner}/{repo}/issues/{issue_number}/sub_issues` (`sub_issue_id`, integer: the id of the sub-issue; `201` on success), `GET …/sub_issues` (`per_page`). Issues: every pull request is an issue, identified by the `pull_request` key. https://docs.github.com/en/rest/issues/sub-issues
+58. GitHub CLI — `gh api` (`-F/--field` converts integers to JSON numbers; `{owner}`/`{repo}` placeholders are filled from the current directory's repository). https://cli.github.com/manual/gh_api
+59. GitHub Changelog, 2026-06-10 — Manage sub-issues, types and dependencies from GitHub CLI (`--parent` in GitHub CLI 2.94.0). https://github.blog/changelog/2026-06-10-manage-sub-issues-types-and-dependencies-from-github-cli/
