@@ -45,6 +45,11 @@ if sys.argv[1:3] == ["issue", "view"] and "PAF_STUB_VIEW_OUTPUT" in os.environ:
     # edit-issue reads the issue first: its view call gets its own answer.
     sys.stdout.write(os.environ["PAF_STUB_VIEW_OUTPUT"])
     sys.exit(int(os.environ.get("PAF_STUB_VIEW_RC", "0")))
+if sys.argv[1:2] == ["api"] and any(a.startswith("namespaces/") for a in sys.argv[2:]) \\
+        and "PAF_STUB_NAMESPACE_OUTPUT" in os.environ:
+    # check-epic reads the namespace first: that call gets its own answer.
+    sys.stdout.write(os.environ["PAF_STUB_NAMESPACE_OUTPUT"])
+    sys.exit(int(os.environ.get("PAF_STUB_NAMESPACE_RC", "0")))
 if sys.argv[1:3] == ["auth", "status"]:
     # An unscoped probe checks every configured instance, so a failing other host fails it.
     if sys.argv[1:] == ["auth", "status"] and os.environ.get("PAF_STUB_OTHER_HOST_FAILS"):
@@ -101,6 +106,14 @@ SIMPLE_ARGS = {
     "list-labels": (),
     "create-change-request": ("--base", "develop", "--title", "T"),
 }
+
+# The epic verbs, kept apart from SIMPLE_ARGS because they neither pass `-R` nor
+# follow the issue/MR output tables; the provider-detection loops cover them too.
+EPIC_ARGS = {
+    "check-epic": (),
+    "create-epic": ("--title", "T"),
+}
+PROVIDER_VERB_ARGS = {**SIMPLE_ARGS, **EPIC_ARGS}
 
 # The verbs whose glab call is told the project with `-R` (MR creation uses the API instead).
 GLAB_REPO_VERBS = [v for v in SIMPLE_ARGS if v not in ("auth-status", "create-change-request")]
@@ -307,7 +320,7 @@ class ProviderDetectionTests(VcsRunner, unittest.TestCase):
         self.assertEqual(proc.stdout, "")
 
     def test_unsupported_host_is_rejected_by_every_provider_verb(self):
-        for verb, args in SIMPLE_ARGS.items():
+        for verb, args in PROVIDER_VERB_ARGS.items():
             with self.subTest(verb=verb):
                 self.fresh()
                 self.set_origin("git@github.com.evil.example:o/r.git")
@@ -317,7 +330,7 @@ class ProviderDetectionTests(VcsRunner, unittest.TestCase):
                 self.assertEqual(self.calls(), [])
 
     def test_missing_origin_is_rejected_by_every_provider_verb(self):
-        for verb, args in SIMPLE_ARGS.items():
+        for verb, args in PROVIDER_VERB_ARGS.items():
             with self.subTest(verb=verb):
                 self.fresh()
                 self.install_stub("gh")
@@ -497,12 +510,12 @@ class StdinPlumbingTests(VcsRunner, unittest.TestCase):
             self.skipTest(f"no pty available: {exc}")
         self.addCleanup(os.close, primary)
         self.addCleanup(os.close, replica)
-        for verb in STDIN_VERBS:
+        for verb in (*STDIN_VERBS, "create-epic"):
             with self.subTest(verb=verb):
                 self.fresh()
                 self.use("gh")
                 proc = subprocess.run(
-                    [str(PAF_VCS), verb, *SIMPLE_ARGS[verb]], cwd=self.repo, stdin=replica,
+                    [str(PAF_VCS), verb, *PROVIDER_VERB_ARGS[verb]], cwd=self.repo, stdin=replica,
                     capture_output=True, text=True, env=self.env(), timeout=10,
                 )
                 self.assertFailed(proc, f"{verb}: expected content on stdin")
@@ -680,6 +693,207 @@ class GitLabMergeRequestTests(VcsRunner, unittest.TestCase):
                 self.assertFailed(proc, "could not read the MR's iid and web_url")
                 self.assertNotIn("NUMBER=", proc.stdout)
                 self.assertNotIn("URL=", proc.stdout)
+
+
+# An origin in a subgroup, so the namespace differs from a bare first segment.
+EPIC_ORIGIN = "git@gitlab.com:g/sub/r.git"
+EPIC_NAMESPACE_ID = "g%2Fsub"
+EPIC_URL = {"gh": "https://github.com/o/r/issues/42", "glab": "https://gitlab.com/groups/g/sub/-/epics/6"}
+
+
+def namespace_json(kind="group"):
+    return json.dumps({"id": 9, "kind": kind, "full_path": "g/sub", "plan": "premium"})
+
+
+def epics_list_argv(namespace_id=EPIC_NAMESPACE_ID):
+    return ["api", "--hostname", "gitlab.com", "--include", f"groups/{namespace_id}/epics?per_page=1"]
+
+
+def included(status, body="[]"):
+    """`glab api --include` output: status line, headers, CRLF blank line, body."""
+    return f"HTTP/2.0 {status}\r\nContent-Type: application/json\r\n\r\n{body}"
+
+
+class CheckEpicTests(VcsRunner, unittest.TestCase):
+    """check-epic: EPIC=unavailable only for a user namespace or a 403 epics list."""
+
+    def check(self, output="", namespace=None, **stub_env):
+        self.use("glab", EPIC_ORIGIN)
+        self.stub_env["PAF_STUB_NAMESPACE_OUTPUT"] = namespace_json() if namespace is None else namespace
+        self.stub_env["PAF_STUB_OUTPUT"] = output
+        self.stub_env.update(stub_env)
+        return self.vcs("check-epic")
+
+    def api_calls(self):
+        calls = self.calls()
+        self.assertEqual(calls[0]["argv"], AUTH_ARGV["glab"])
+        return [c["argv"] for c in calls[1:]]
+
+    def test_github_can_always_hold_an_epic_as_an_issue(self):
+        self.use("gh")
+        proc = self.vcs("check-epic")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, "EPIC=available\n")
+        self.assertEqual([c["argv"] for c in self.calls()], [AUTH_ARGV["gh"]])
+
+    def test_a_group_whose_epics_list_answers_200_is_available(self):
+        proc = self.check(output=included("200 OK"))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, "EPIC=available\n")
+        self.assertEqual(self.api_calls(), [
+            ["api", "--hostname", "gitlab.com", f"namespaces/{EPIC_NAMESPACE_ID}"],
+            epics_list_argv(),
+        ])
+
+    def test_the_namespace_is_the_project_path_minus_its_last_segment(self):
+        for origin, namespace_id in (
+            ("https://gitlab.com/o/r.git", "o"),
+            ("ssh://git@altssh.gitlab.com:443/a/b/c/d.git", "a%2Fb%2Fc"),
+        ):
+            with self.subTest(origin=origin):
+                self.fresh()
+                self.use("glab", origin)
+                self.stub_env.update(PAF_STUB_NAMESPACE_OUTPUT=namespace_json(),
+                                     PAF_STUB_OUTPUT=included("200 OK"))
+                proc = self.vcs("check-epic")
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(self.api_calls()[1], epics_list_argv(namespace_id))
+
+    def test_a_user_namespace_is_unavailable_without_asking_for_epics(self):
+        proc = self.check(namespace=namespace_json("user"))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, "EPIC=unavailable\n")
+        self.assertEqual(len(self.api_calls()), 1)
+
+    def test_a_403_epics_list_is_unavailable(self):
+        body = json.dumps({"message": "403 Forbidden"})
+        proc = self.check(output=included("403 Forbidden", body), PAF_STUB_RC="1",
+                          PAF_STUB_STDERR="glab: 403 Forbidden (HTTP 403)\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, "EPIC=unavailable\n")
+
+    def test_any_other_epics_list_answer_is_an_error_not_unavailable(self):
+        for label, output, rc in (
+            ("404", included("404 Not Found", '{"message":"404 Group Not Found"}'), "1"),
+            ("401", included("401 Unauthorized", '{"message":"401 Unauthorized"}'), "1"),
+            ("500", included("500 Internal Server Error", ""), "1"),
+            ("no status line", "connection refused", "1"),
+            ("200 but glab failed", included("200 OK"), "1"),
+            ("403 not first", "noise\n" + included("403 Forbidden"), "1"),
+        ):
+            with self.subTest(case=label):
+                self.fresh()
+                proc = self.check(output=output, PAF_STUB_RC=rc)
+                self.assertFailed(proc, "check-epic: the GitLab epics list answered")
+                self.assertNotIn("EPIC=", proc.stdout)
+
+    def test_a_failed_namespace_lookup_keeps_its_status_and_never_lists_epics(self):
+        proc = self.check(namespace='{"message":"404 Namespace Not Found"}', PAF_STUB_NAMESPACE_RC="3")
+        self.assertEqual(proc.returncode, 3)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn("404 Namespace Not Found", proc.stderr)
+        self.assertEqual(len(self.api_calls()), 1)
+
+    def test_an_unreadable_namespace_is_an_error(self):
+        for label, namespace in (
+            ("not JSON", "<html>"),
+            ("array", json.dumps([{"kind": "group"}])),
+            ("no kind", json.dumps({"id": 9})),
+            ("other kind", json.dumps({"kind": "project"})),
+        ):
+            with self.subTest(case=label):
+                self.fresh()
+                proc = self.check(namespace=namespace)
+                self.assertFailed(proc, "could not read the namespace kind")
+                self.assertNotIn("EPIC=", proc.stdout)
+                self.assertEqual(len(self.api_calls()), 1)
+
+    def test_a_project_path_gitlab_cannot_have_never_reaches_the_api(self):
+        self.use("glab", "https://gitlab.com/o/r%2Fevil.git")
+        proc = self.vcs("check-epic")
+        self.assertFailed(proc, "not a gitlab.com project path")
+        self.assertEqual(self.api_calls(), [])
+
+
+class CreateEpicTests(VcsRunner, unittest.TestCase):
+    """create-epic: an issue on GitHub, a group epic through `glab api` on GitLab."""
+
+    def create(self, provider, output=None, stdin=NASTY_BODY, title=NASTY_TITLE, **stub_env):
+        self.use(provider, EPIC_ORIGIN if provider == "glab" else None)
+        if output is None:
+            output = (json.dumps({"id": 33, "iid": 6, "web_url": EPIC_URL["glab"], "description": stdin})
+                      if provider == "glab" else EPIC_URL["gh"] + "\n")
+        self.stub_env["PAF_STUB_OUTPUT"] = output
+        self.stub_env.update(stub_env)
+        return self.vcs("create-epic", "--title", title, stdin=stdin)
+
+    def test_github_creates_an_issue_from_stdin_without_labels(self):
+        proc = self.create("gh")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        call = self.provider_call()
+        self.assertEqual(call["argv"], ["issue", "create", "--title", NASTY_TITLE, "--body-file", "-"])
+        self.assertEqual(call["stdin"], NASTY_BODY)
+        self.assertTrue(proc.stdout.startswith(f"NUMBER=42\nURL={EPIC_URL['gh']}\n---\n"))
+
+    def test_gitlab_posts_one_json_epic_to_the_parent_group(self):
+        proc = self.create("glab")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        call = self.provider_call()
+        self.assertEqual(call["argv"], ["api", "--hostname", "gitlab.com", "--method", "POST",
+                                        "-H", "Content-Type: application/json",
+                                        f"groups/{EPIC_NAMESPACE_ID}/epics", "--input", "-"])
+        self.assertEqual(json.loads(call["stdin"]), {"title": NASTY_TITLE, "description": NASTY_BODY})
+
+    def test_gitlab_project_path_gitlab_cannot_have_never_reaches_the_api(self):
+        self.use("glab", "https://gitlab.com/o/r%2Fevil.git")
+        proc = self.vcs("create-epic", "--title", "T", stdin="body")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("not a gitlab.com project path", proc.stderr)
+        self.assertEqual([c["argv"] for c in self.calls() if c["argv"][:1] == ["api"]], [])
+
+    def test_gitlab_payload_keeps_every_value_unchanged(self):
+        for title, body in (("[wip]", "dos\r\nline\rlone cr\n\r\nend"), ("@-", "x"),
+                            ("true", "y"), ("ünïcode — title", "z")):
+            with self.subTest(title=title):
+                self.fresh()
+                proc = self.create("glab", stdin=body, title=title)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(json.loads(self.provider_call()["stdin"]),
+                                 {"title": title, "description": body})
+
+    def test_gitlab_success_prints_number_url_separator_then_the_url_only(self):
+        url = EPIC_URL["glab"]
+        proc = self.create("glab")
+        self.assertEqual(proc.stdout, f"NUMBER=6\nURL={url}\n---\n{url}\n")
+
+    def test_gitlab_response_without_a_usable_iid_and_web_url_fails_without_guessing(self):
+        url = EPIC_URL["glab"]
+        for label, output in (
+            ("empty", ""),
+            ("not JSON", f"created {url}\n"),
+            ("no iid", json.dumps({"id": 33, "web_url": url})),
+            ("iid zero", json.dumps({"iid": 0, "web_url": url})),
+            ("multi-line web_url", json.dumps({"iid": 6, "web_url": f"{url}\nURL=https://evil.example"})),
+        ):
+            with self.subTest(output=label):
+                self.fresh()
+                proc = self.create("glab", output=output)
+                self.assertFailed(proc, "could not read the epic's iid and web_url")
+                self.assertNotIn("NUMBER=", proc.stdout)
+
+    def test_gitlab_rejection_keeps_its_exit_status_and_shows_the_error(self):
+        proc = self.create("glab", output='{"message":"403 Forbidden"}', PAF_STUB_RC="1",
+                           PAF_STUB_STDERR="glab: 403 Forbidden (HTTP 403)\n")
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn("403 Forbidden", proc.stderr)
+
+    def test_title_and_body_are_required(self):
+        self.use("gh")
+        self.assertFailed(self.vcs("create-epic", stdin="body"), "create-epic: --title is required")
+        self.assertFailed(self.vcs("create-epic", "--title", stdin="body"), "--title requires a value")
+        self.assertFailed(self.vcs("create-epic", "--label", "x", stdin="body"), "unknown flag '--label'")
+        self.assertEqual(self.calls(), [])
 
 
 class EditIssueTests(VcsRunner, unittest.TestCase):

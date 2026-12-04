@@ -8,7 +8,7 @@ Every PAF agent returns its result as its **report**: **exactly one fenced ` ```
 agent: "<agent-name>"            # required
 status: "success"               # required — one of: success | failure | needs_retry
 summary: |                       # required — the agent's primary textual output
-  one paragraph (or, for issue-writer, the full drafted issue)
+  one paragraph (or, for issue-writer, the full drafted issue or epic)
 artifacts:                       # always present; [] when none
   - path: "<relative file path>"
     action: "created"           # one of: created | modified | deleted

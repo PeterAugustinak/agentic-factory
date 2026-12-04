@@ -271,6 +271,10 @@ Implemented — see [`docs/skills/check-out.md`](skills/check-out.md) for the cu
 
 Implemented — see [`docs/skills/upgrade-issue-to-paf.md`](skills/upgrade-issue-to-paf.md) for the current orchestration diagram and explanation. It is a helper skill, not part of the feature pipeline.
 
+#### `create-epic`
+
+Implemented — see [`docs/skills/create-epic.md`](skills/create-epic.md) for the current orchestration diagram and explanation. It is a helper skill, not part of the feature pipeline.
+
 ---
 
 ## 3. Tool access scope per agent
@@ -639,7 +643,7 @@ Implemented — see [`docs/skills/upgrade-issue-to-paf.md`](skills/upgrade-issue
 
 **What is checked**
 
-- **Decision:** Both externally-verifiable claims (a CLI flag, an API signature, library behaviour, and the cited spec's caveats and scope limits, not just its headline rule) **and** repo-grounded ones (a named path that does not exist, a description of current behaviour that contradicts the code, an approach infeasible against the existing implementation). **Findings are bounded to factual/feasibility and completeness defects**, never implementation guidance (flag choices, edge-case handling, fixture design, output formatting). The boundary is owned by `agents/issue-validator.md`, so it applies wherever the agent runs.
+- **Decision:** Both externally-verifiable claims (a CLI flag, an API signature, library behaviour, and the cited spec's caveats and scope limits, not just its headline rule) **and** repo-grounded ones (a named path that does not exist, a description of current behaviour that contradicts the code, an approach infeasible against the existing implementation). **Findings are bounded to factual/feasibility and completeness defects**, never implementation guidance (flag choices, edge-case handling, fixture design, output formatting). The boundary is owned by `agents/issue-validator.md`, so it applies wherever the agent runs. An epic is checked in the agent's narrower Epic scope (**High-level epic validation**, below).
 - **Why:** Implementation guidance is decided later, against the live repository, not at validation time. Owning the boundary in the agent keeps it caller-agnostic (§2).
 - **Source:** PAF design choice; no external source.
 
@@ -716,6 +720,33 @@ Implemented — see [`docs/skills/upgrade-issue-to-paf.md`](skills/upgrade-issue
 - **Why:** An infeasible approach surfaces at the plan-review gate regardless of how the issue was validated. Re-validating the edge cases below is traded for never re-validating a PAF issue and never hitting the non-deterministic false blocker.
 - **Source:** PAF design choice; no external source.
 - **Accepted risk:** Two symmetric false-skip cases. (1) *Heading survives manual edits* — an issue PAF authored and a developer then edited after creation still carries it and is skipped at implementation time. (2) *Coincidental content* — a hand-written issue that happens to contain a line reading exactly `## For implementation agent` would be mistaken for a validated one and skip the validator that is otherwise its only check; matching the whole line exactly makes this unlikely but not impossible. An accepted limit, not a closed hole.
+
+### Epics (`create-epic`)
+
+**Epics drafted by a helper skill**
+
+- **Decision:** `create-epic` is a helper skill that turns a discussed topic spanning a whole feature into an epic: a noun-phrase title, then Problem, Goal, Approach, Core technical decisions, the planned issues in implementation order, and Sources. It has no acceptance criteria and no agent section, and it never creates or links issues. It reuses `issue-writer` and `issue-validator` through an Epic mode and an Epic scope in their definitions instead of adding agents. As implemented: `skills/paf-create-epic/SKILL.md`, and the Epic mode and Epic scope of `agents/issue-writer.md` and `agents/issue-validator.md`.
+- **Why:** It is used rarely and sits outside the pipeline (§2, Three skill kinds). An epic names a topic, not a task, and is never implemented itself — its issues are — so it carries only what a later `create-issue` run needs. The breakdown follows the same INVEST rule as `create-issue`'s split triage, so that run can split as the list does. Drafting and fact-checking are the same skills as for an issue, as with `upgrade-issue-to-paf`, which reuses `issue-writer` the same way.
+- **Source:** #176; (33).
+
+**High-level epic validation**
+
+- **Decision:** An epic is validated only for high-level facts and contradictions: that the libraries, technologies and services it names exist and do what it says, that its core decisions fit together, and that its parts contradict neither each other nor the decisions. No repository check and no completeness check. A wrong fact whose correct value is stated is fixed in place; a contradiction, or a wrong fact without a stated value, is shown to the developer at the breakpoint; warnings are dropped.
+- **Why:** The core decisions were already tested in a proof of concept or discussion, and each issue gets the full validation in its own `create-issue` run, against the repository as it then stands.
+- **Source:** #176.
+
+**One breakpoint: the planned issues**
+
+- **Decision:** `create-epic` has exactly one developer breakpoint, after validation and before posting: the planned issues, plus any contradiction to resolve, confirmed or changed. A change redrafts the epic and re-validates only the changed parts, with no cap. An input too thin to draft from, a project value that cannot be found, or a namespace that cannot host an epic stops the run with a message; a stop is not a question phase.
+- **Why:** Modelled on `create-issue`'s split prompt: the breakdown is the decision an epic exists to record, and only the developer can settle a real contradiction. Re-validating only the delta follows `create-issue`'s update rule (Findings handling, above).
+- **Source:** #176.
+
+**GitLab group epic through the Epics REST API**
+
+- **Decision:** On GitLab the epic is a native epic in the group that holds the origin project — the project path minus its last segment — created with `POST /groups/:id/epics` through `glab api --hostname gitlab.com`, like a merge request. Before the breakpoint, `paf-vcs check-epic` decides whether the namespace can host one: unavailable only when the Namespaces API reports `kind: user`, or `GET /groups/:id/epics` answers HTTP 403, read from the status line `glab api --include` prints first; any other answer is a plain failure. Then the run stops and posts nothing — never a GitLab issue instead. On GitHub, which has no epic entity, the epic is an issue, with no label. As implemented: `cmd_check_epic` and `cmd_create_epic` in `skills/paf-shared/paf-vcs`.
+- **Why:** GitLab epics are group-level and need a Premium or Ultimate group. The Epics REST API is the one GitLab API whose documentation states both the created epic's `iid` and `web_url` and a "not available" status (403). `glab work-items create` is marked experimental in `glab` 1.97.0, and the work-item GraphQL documentation shows neither those fields in its create example nor an availability signal. Checking before the breakpoint means the developer never confirms an epic that cannot be posted, and keeping 403 as the only "unavailable" answer keeps an authentication or network failure from being reported as missing epics. The developer decided an epic must not silently become something else.
+- **Source:** #176; (48) Epics API; (49) Namespaces API; (50) REST pagination; (51) `glab api` source; (52) `glab work-items create`; (53) epic work items migration guide.
+- **Accepted risk:** (a) The Epics REST API is deprecated since GitLab 17.0 and planned for removal in API v5; GitLab recommends the Work Items API from 18.1, so this must move there before v5. (b) A 403 on the epics list for another reason would read as "not available"; the Namespaces call before it fails first on a token without API access, which narrows this. (c) Verified against the documentation and the `glab` 1.97.0 source, not against a live group: no authenticated `glab` was available.
 
 ### Malformed-contract escalation
 
@@ -809,9 +840,15 @@ Implemented — see [`docs/skills/upgrade-issue-to-paf.md`](skills/upgrade-issue
 
 **Per-feature cost ledger**
 
-- **Decision:** PAF maintains its own **per-feature cost ledger** that every run of the three main skills — `create-issue`, `implement-issue`, `check-out` — and of `upgrade-issue-to-paf` appends its per-invocation cost to.
+- **Decision:** PAF maintains its own **per-feature cost ledger** that every run of the three main skills — `create-issue`, `implement-issue`, `check-out` — and of `upgrade-issue-to-paf` appends its per-invocation cost to. `create-epic` reports its cost but appends to no ledger (**Epic runs are not in a ledger**, below).
 - **Why:** A feature spans the three main-skill runs, usually in separate Claude Code sessions, though `implement-issue` and `check-out` in particular often run back-to-back in one; Claude Code has no native cross-session cost aggregation.
 - **Source:** PAF design choice; no external source.
+
+**Epic runs are not in a ledger**
+
+- **Decision:** A `create-epic` run reports its cost but writes no ledger entry: it marks and records with neither an issue number nor a branch, so the cost helper reports it without adding it to a feature. As implemented: steps 1 and 7 of `skills/paf-create-epic/SKILL.md`.
+- **Why:** An epic is never checked out, so `check-out` would never total or remove its entry, and a GitLab epic's number is from a different sequence than issue numbers, so keying on it could collide with an issue's ledger.
+- **Source:** #176.
 
 **Keyed by issue number, or by branch when there is none**
 
@@ -944,3 +981,9 @@ Decisions are grounded in the official Claude Code documentation or an establish
 45. GitLab REST API — Issues (the issue object's `description`; `null` when the issue has none). https://docs.gitlab.com/api/issues/
 46. GitHub CLI — `gh issue view` (`--json` fields, `body` among them). https://cli.github.com/manual/gh_issue_view
 47. GitLab — Work items, View all work items (URLs that contain `/issues/:iid` redirect to `/work_items/:iid`; generally available in GitLab 18.10, feature flag `work_item_planning_view` removed). https://docs.gitlab.com/user/work_items/
+48. GitLab REST API — Epics (deprecated): `POST /groups/:id/epics` (`id`: group ID or URL-encoded path; `iid` and `web_url` in the response), `GET /groups/:id/epics`, "If epics feature is not available a `403` status code is returned", Tier Premium/Ultimate, deprecated in GitLab 17.0 and planned for removal in API v5. https://docs.gitlab.com/api/epics
+49. GitLab REST API — Namespaces: `GET /namespaces/:id` (`id`: ID or URL-encoded path; `kind`: `user` or `group`). https://docs.gitlab.com/api/namespaces
+50. GitLab REST API — Pagination (`per_page`). https://docs.gitlab.com/api/rest/#offset-based-pagination
+51. GitLab CLI source, tag v1.97.0 — `internal/commands/api/api.go` (`--include` prints `resp.Proto resp.Status` first on stdout; a status above 299 still prints the body and returns an error). https://gitlab.com/gitlab-org/cli/-/blob/v1.97.0/internal/commands/api/api.go
+52. GitLab CLI — `glab work-items create` (`--type epic --group`, EXPERIMENTAL). https://docs.gitlab.com/cli/work-items/create/
+53. GitLab — Migrate epic APIs to work items (`workItemCreate`; Epics REST API superseded by the Work Items API from GitLab 18.1). https://docs.gitlab.com/api/graphql/epic_work_items_api_migration_guide/

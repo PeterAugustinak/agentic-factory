@@ -30,4 +30,5 @@ escalation).
 `issue-writer` and `issue-validator` never settle an open choice. A crucial one — it changes the Goal or
 the acceptance criteria (in an issue without them, the outcomes its body states) — is reported for the developer (`Undecided:` / `Uncovered:`); any other is left
 for `/paf:implement-issue` to settle in plan mode (`### Open decisions` in the issue / an `Open decision:`
-warning).
+warning). For an epic (`/paf:create-epic`) neither reports open choices: `issue-writer`'s Epic mode names them in
+the planned issue they belong to, and `issue-validator`'s Epic scope checks only facts and contradictions.
