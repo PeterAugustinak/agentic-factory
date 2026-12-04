@@ -223,12 +223,15 @@ read_stdin() {
 # (create-issue has no review gate), so treat the match as best-effort.
 # The `|| true` guards keep an empty grep match (no URL) from aborting the
 # script under `set -e` before the graceful error below can run.
+# A GitLab issue URL is matched in both the `/-/issues/<n>` and the
+# `/-/work_items/<n>` form. This runs only after the CLI exited 0, so a missing
+# URL means the resource was most likely created: the error says so.
 extract_identifier() {
   local output="$1" url number
-  url="$(printf '%s\n' "$output" | grep -Eo 'https?://[^[:space:]]+/(issues|pull|merge_requests)/[0-9]+' | tail -1 || true)"
+  url="$(printf '%s\n' "$output" | grep -Eo 'https?://[^[:space:]]+/(issues|work_items|pull|merge_requests)/[0-9]+' | tail -1 || true)"
   if [ -z "$url" ]; then
     printf '%s\n' "$output"
-    err "could not find an issue/PR/MR URL in the provider CLI output above; not guessing the identifier."
+    err "the provider CLI reported success, but no issue/PR/MR URL was found in its output above, so the identifier is not guessed. The issue/PR/MR was probably created: check the provider before re-posting."
   fi
   number="$(printf '%s\n' "$url" | grep -Eo '[0-9]+$' || true)"
   printf 'NUMBER=%s\n' "$number"

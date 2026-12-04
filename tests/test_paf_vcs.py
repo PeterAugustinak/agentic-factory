@@ -541,6 +541,13 @@ class OutputContractTests(VcsRunner, unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertTrue(proc.stdout.startswith(f"NUMBER=42\nURL={ISSUE_URL['gh']}\n---\n"))
 
+    def test_glab_work_items_issue_url_is_recognised(self):
+        url = "https://gitlab.com/o/r/-/work_items/42"
+        raw = f"Creating issue in o/r\n\n{url}\n"
+        proc = self.run_verb("glab", "create-issue", output=raw)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, f"NUMBER=42\nURL={url}\n---\n{raw}")
+
     def test_output_without_url_fails_without_guessing(self):
         for provider in ("gh", "glab"):
             for verb in CREATE_VERBS:
@@ -549,7 +556,9 @@ class OutputContractTests(VcsRunner, unittest.TestCase):
                 with self.subTest(provider=provider, verb=verb):
                     self.fresh()
                     proc = self.run_verb(provider, verb, output="created, but no link printed\n")
-                    self.assertFailed(proc, "could not find an issue/PR/MR URL")
+                    self.assertFailed(proc, "the provider CLI reported success")
+                    self.assertIn("probably created", proc.stderr)
+                    self.assertIn("before re-posting", proc.stderr)
                     self.assertNotIn("NUMBER=", proc.stdout)
                     self.assertNotIn("URL=", proc.stdout)
 
