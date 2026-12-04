@@ -42,6 +42,7 @@ Core skills (end-to-end workflow, in order):
 
 Helper skills (specific purposes):
   /paf:clean-up
+  /paf:create-epic
   /paf:upgrade-issue-to-paf
 """
 
@@ -146,7 +147,7 @@ class InstallTests(ScriptRunner, unittest.TestCase):
         core, helpers = out.split("Core skills")[1].split("Helper skills (specific purposes):\n")
         self.assertNotIn("/paf:zz-extra", core)
         self.assertEqual(helpers.split("\n\n")[0].splitlines(),
-                         ["  /paf:clean-up", "  /paf:upgrade-issue-to-paf", "  /paf:zz-extra"])
+                         ["  /paf:clean-up", "  /paf:create-epic", "  /paf:upgrade-issue-to-paf", "  /paf:zz-extra"])
 
     def test_reinstall_is_idempotent(self):
         self.write_settings({"hooks": {"PreToolUse": [OLD_PAF_ENTRY, USER_PRE_ENTRY]}})

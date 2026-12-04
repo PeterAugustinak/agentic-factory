@@ -15,7 +15,9 @@
 # is taken from the origin remote: the `glab` issue verbs name the project with
 # `-R https://gitlab.com/<path>`, and `create-change-request` POSTs to the
 # gitlab.com REST API through `glab api --hostname gitlab.com` with the
-# URL-encoded path, so no git remote is consulted.
+# URL-encoded path, so no git remote is consulted. The epic verbs work the same
+# way on the origin project's parent namespace — the group a GitLab epic lives
+# in; on GitHub, which has no epic entity, an epic is an issue.
 #
 # Usage:
 #   paf-vcs provider
@@ -26,12 +28,19 @@
 #   paf-vcs edit-issue <id> --append                           (appendix on stdin)
 #   paf-vcs list-labels
 #   paf-vcs create-change-request --base <branch> --title <t>  (body on stdin)
+#   paf-vcs check-epic
+#   paf-vcs create-epic --title <t>                            (body on stdin)
 #
-# `create-issue` and `create-change-request` print machine-parseable
-# `NUMBER=<n>` / `URL=<url>` lines, a `---` separator, then the raw provider
-# output — for a GitLab merge request, the MR URL only, since the API response
-# echoes the whole description. Every other verb passes the provider CLI's
-# output through as-is.
+# `create-issue`, `create-change-request` and `create-epic` print
+# machine-parseable `NUMBER=<n>` / `URL=<url>` lines, a `---` separator, then
+# the raw provider output — for a GitLab merge request or epic, its URL only,
+# since the API response echoes the whole description. Every other verb passes
+# the provider CLI's output through as-is, except `check-epic`.
+#
+# `check-epic` prints `EPIC=available` or `EPIC=unavailable`: unavailable only
+# when the GitLab namespace is a user's own, or a group whose epics list answers
+# HTTP 403 — the Epics API's "feature not available" status. Any other failure
+# exits non-zero, so it is never mistaken for an unavailable namespace.
 #
 # `edit-issue --append` reads the issue's current description itself, from the
 # provider's JSON, and writes back that description byte for byte, a blank
@@ -120,6 +129,14 @@ glab_project_id() {
   printf '%s\n' "${path//\//%2F}"
 }
 
+# The REST API `:id` of the namespace holding the origin's project (e.g.
+# group%2Fsub for group/sub/project): the project's `:id` minus its last segment.
+glab_namespace_id() {
+  local id
+  id="$(glab_project_id)" || exit
+  printf '%s\n' "${id%\%2F*}"
+}
+
 # The create-MR request body: one JSON document, so no glab field conversion
 # can alter a value. argv: source branch, target branch, title; stdin: description,
 # read as bytes so carriage returns are not folded into newlines.
@@ -128,16 +145,22 @@ json.dump({"source_branch": sys.argv[1], "target_branch": sys.argv[2],
            "title": sys.argv[3],
            "description": sys.stdin.buffer.read().decode("utf-8")}, sys.stdout)'
 
-# Reads the create-MR response on stdin and prints the NUMBER=/URL=/--- lines
-# from its `iid` and `web_url`; exits 1 when either is missing or malformed.
-MR_RESPONSE_PY='import json, sys
+# The create-epic request body, built like the MR's. argv: title; stdin: description.
+EPIC_REQUEST_PY='import json, sys
+json.dump({"title": sys.argv[1],
+           "description": sys.stdin.buffer.read().decode("utf-8")}, sys.stdout)'
+
+# Reads a create-MR or create-epic response on stdin and prints the
+# NUMBER=/URL=/--- lines from its `iid` and `web_url`; exits 1 when either is
+# missing or malformed.
+CREATED_RESPONSE_PY='import json, sys
 try:
-    mr = json.load(sys.stdin)
+    resp = json.load(sys.stdin)
 except ValueError:
     sys.exit(1)
-if not isinstance(mr, dict):
+if not isinstance(resp, dict):
     sys.exit(1)
-iid, url = mr.get("iid"), mr.get("web_url")
+iid, url = resp.get("iid"), resp.get("web_url")
 if type(iid) is not int or iid <= 0:
     sys.exit(1)
 if not isinstance(url, str) or not url or any(c.isspace() for c in url):
@@ -163,23 +186,42 @@ if not isinstance(body, str):
 body = body.encode("utf-8")
 sys.stdout.buffer.write(body + (b"\n\n" if body else b"") + os.environb[b"PAF_VCS_APPENDIX"])'
 
-# Create a GitLab MR through glab's direct API call to gitlab.com. Unlike
+# Reads a namespace on stdin and prints its `kind` (`user` or `group`); exits 1
+# when the JSON or the kind is missing or anything else.
+NAMESPACE_KIND_PY='import json, sys
+try:
+    ns = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+if not isinstance(ns, dict) or ns.get("kind") not in ("user", "group"):
+    sys.exit(1)
+sys.stdout.write(ns["kind"] + "\n")'
+
+# POST a JSON payload to a gitlab.com REST endpoint through glab's direct API
+# call, then print the NUMBER=/URL=/--- lines of the created resource. Unlike
 # `glab mr create`, `glab api --hostname` never resolves the git remotes.
 # glab's stderr goes straight to the caller; only stdout is parsed.
-glab_create_mr() {
-  local base="$1" source="$2" title="$3" body="$4" id payload output rc=0
-  id="$(glab_project_id)"
-  payload="$(printf '%s' "$body" | python3 -I -c "$MR_REQUEST_PY" "$source" "$base" "$title")"
+# argv: endpoint, payload, what is created (for the error message).
+glab_post_created() {
+  local endpoint="$1" payload="$2" what="$3" output rc=0
   output="$(printf '%s' "$payload" | glab api --hostname gitlab.com --method POST \
-    -H "Content-Type: application/json" "projects/${id}/merge_requests" --input -)" || rc=$?
+    -H "Content-Type: application/json" "$endpoint" --input -)" || rc=$?
   if [ "$rc" -ne 0 ]; then
     printf '%s\n' "$output" >&2
     exit "$rc"
   fi
-  printf '%s' "$output" | python3 -I -c "$MR_RESPONSE_PY" || {
+  printf '%s' "$output" | python3 -I -c "$CREATED_RESPONSE_PY" || {
     printf '%s\n' "$output" >&2
-    err "could not read the MR's iid and web_url from the GitLab API response above; not guessing the identifier."
+    err "could not read the ${what}'s iid and web_url from the GitLab API response above; not guessing the identifier. The ${what} was probably created: check GitLab before re-posting."
   }
+}
+
+# Create a GitLab MR on the origin's project.
+glab_create_mr() {
+  local base="$1" source="$2" title="$3" body="$4" id payload
+  id="$(glab_project_id)"
+  payload="$(printf '%s' "$body" | python3 -I -c "$MR_REQUEST_PY" "$source" "$base" "$title")"
+  glab_post_created "projects/${id}/merge_requests" "$payload" MR
 }
 
 require_cli() {
@@ -402,8 +444,77 @@ cmd_create_change_request() {
   finish_create "$rc" "$output"
 }
 
+# Whether an epic can be posted for the origin. GitHub has no epic entity, so
+# an epic is an issue there, which any repository can hold.
+cmd_check_epic() {
+  local provider
+  provider="$(resolve_provider)"
+  if [ "$provider" = "gh" ]; then
+    echo "EPIC=available"
+    return
+  fi
+  local id ns kind rc=0
+  id="$(glab_namespace_id)"
+  ns="$(glab api --hostname gitlab.com "namespaces/${id}" </dev/null)" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    printf '%s\n' "$ns" >&2
+    exit "$rc"
+  fi
+  kind="$(printf '%s' "$ns" | python3 -I -c "$NAMESPACE_KIND_PY")" || {
+    printf '%s\n' "$ns" >&2
+    err "check-epic: could not read the namespace kind from the GitLab API response above."
+  }
+  # A personal namespace is not a group, and GitLab epics are group-level.
+  if [ "$kind" = "user" ]; then
+    echo "EPIC=unavailable"
+    return
+  fi
+  # `--include` puts the HTTP status line first on stdout, an error included.
+  local output status
+  output="$(glab api --hostname gitlab.com --include "groups/${id}/epics?per_page=1" </dev/null)" || rc=$?
+  status="$(printf '%s\n' "$output" | sed -nE '1s#^HTTP/[0-9.]+ ([0-9]{3})( .*)?$#\1#p')"
+  # rc is 0 here (the namespace call exited on failure), so it now holds only this
+  # call's status: glab exits non-zero on a 403, which `403:*` matches on purpose.
+  case "$status:$rc" in
+    200:0) echo "EPIC=available" ;;
+    403:*) echo "EPIC=unavailable" ;;
+    *)
+      printf '%s\n' "$output" >&2
+      err "check-epic: the GitLab epics list answered ${status:-no HTTP status}; cannot tell whether this namespace can host an epic."
+      ;;
+  esac
+}
+
+cmd_create_epic() {
+  local title=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --title) [ $# -ge 2 ] || err "create-epic: --title requires a value"; title="$2"; shift 2 ;;
+      *) err "create-epic: unknown flag '$1'" ;;
+    esac
+  done
+  [ -n "$title" ] || err "create-epic: --title is required"
+  local body
+  body="$(read_stdin create-epic)"
+  local provider
+  provider="$(resolve_provider)"
+
+  if [ "$provider" = "glab" ]; then
+    local id payload
+    id="$(glab_namespace_id)"
+    payload="$(printf '%s' "$body" | python3 -I -c "$EPIC_REQUEST_PY" "$title")"
+    glab_post_created "groups/${id}/epics" "$payload" epic
+    return
+  fi
+  local output rc=0
+  output="$(printf '%s' "$body" | gh issue create --title "$title" --body-file - 2>&1)" || rc=$?
+  finish_create "$rc" "$output"
+}
+
+VERBS="provider, auth-status, create-issue, view-issue, comment-issue, edit-issue, list-labels, create-change-request, check-epic, create-epic"
+
 usage() {
-  err "usage: paf-vcs <verb> [args...] — verbs: provider, auth-status, create-issue, view-issue, comment-issue, edit-issue, list-labels, create-change-request"
+  err "usage: paf-vcs <verb> [args...] — verbs: ${VERBS}"
 }
 
 main() {
@@ -419,7 +530,9 @@ main() {
     edit-issue) cmd_edit_issue "$@" ;;
     list-labels) cmd_list_labels ;;
     create-change-request) cmd_create_change_request "$@" ;;
-    *) err "unknown verb '$verb' — verbs: provider, auth-status, create-issue, view-issue, comment-issue, edit-issue, list-labels, create-change-request" ;;
+    check-epic) cmd_check_epic ;;
+    create-epic) cmd_create_epic "$@" ;;
+    *) err "unknown verb '$verb' — verbs: ${VERBS}" ;;
   esac
 }
 
