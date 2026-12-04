@@ -5,6 +5,29 @@ All notable changes to PAF are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.41.0] - 2026-12-04
+
+### Added
+
+- `/paf:create-epic [topic]` turns a feature you have just discussed into an epic: Problem, Goal,
+  Approach, the core technical decisions, a numbered list of planned issues in implementation
+  order, and Sources. It posts a native group epic on GitLab (Premium or Ultimate; otherwise it
+  prints the draft and posts nothing) and an issue on GitHub. `issue-writer` and
+  `issue-validator` gain an epic mode for it (#176).
+- `/paf:create-issues-from-epic <n>` creates every issue an epic lists, in order, each drafted
+  with knowledge of the earlier ones, and attaches each to the epic — a child issue on GitLab, a
+  sub-issue on GitHub. `paf-vcs` gains the `view-epic` and `add-to-epic` verbs (#178).
+
+### Changed
+
+- `/paf:create-issue`'s draft, validate, resolve and post steps now live in a shared issue core
+  that the epic helpers reuse; the skill behaves as before (#177).
+
+### Fixed
+
+- `paf-vcs` recognises GitLab issue URLs of the `/-/work_items/<n>` form, and when no URL comes
+  back it says the issue was probably created rather than reporting a plain failure (#174).
+
 ## [0.40.0] - 2026-12-02
 
 ### Added
