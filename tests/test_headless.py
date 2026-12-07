@@ -24,6 +24,11 @@ STUB = textwrap.dedent(r'''
     #!{python}
     import json, os, signal, sys, time
     args = sys.argv[1:]
+    if args[:2] == ["auth", "status"]:
+        auth = os.environ.get("STUB_AUTH", "in")
+        if auth == "hang":
+            time.sleep(120)
+        sys.exit({{"in": 0, "out": 1}}.get(auth, 3))
     agent = args[args.index("--agent") + 1]
     log = os.path.join(os.environ["STUB_LOG"], agent + ".json")
     prompt = sys.stdin.read()
@@ -47,6 +52,14 @@ STUB = textwrap.dedent(r'''
         result["result"] = "x" * 300000 + "\n" + report
         print(json.dumps(result))
     elif mode == "exit1":
+        sys.stderr.write("boom\n  second line\n")
+        sys.exit(1)
+    elif mode == "exit2":
+        sys.exit(2)
+    elif mode == "authfail":
+        result["is_error"] = True
+        result["result"] = "Not logged in · Please run /login"
+        print(json.dumps(result))
         sys.exit(1)
     elif mode == "badjson":
         print("not json")
@@ -148,6 +161,32 @@ class ProbeTests(HeadlessTestCase):
         out = self.run_helper("", "probe", env={"PATH": "/usr/bin:/bin"}).stdout.strip()
         self.assertEqual(out, "HEADLESS=unavailable — claude not found on PATH")
 
+    def test_unavailable_when_signed_out(self):
+        self.assertEqual(self.probe(STUB_AUTH="out"), "HEADLESS=unavailable — claude is not signed in")
+
+    def test_unavailable_when_the_sign_in_check_exits_otherwise(self):
+        self.assertEqual(self.probe(STUB_AUTH="odd"), "HEADLESS=unavailable — could not check the "
+                         "claude sign-in (claude auth status exited 3)")
+
+    def test_unavailable_when_the_sign_in_check_cannot_run(self):
+        mod = load_module(HEADLESS, "paf_headless_probe_norun")
+        broken = self.bin / "claude-broken"
+        broken.write_text("not executable")
+        self.assertEqual(mod.auth_problem(str(broken)), "could not check the "
+                         "claude sign-in (claude auth status could not run)")
+
+    def test_unavailable_when_the_sign_in_check_hangs(self):
+        mod = load_module(HEADLESS, "paf_headless_probe_under_test")
+        mod.AUTH_TIMEOUT_S = 0.5
+        old = dict(os.environ)
+        os.environ.update(PATH=self.env["PATH"], STUB_AUTH="hang")
+        try:
+            self.assertEqual(mod.auth_problem(str(self.bin / "claude")), "could not check the "
+                             "claude sign-in (claude auth status timed out)")
+        finally:
+            os.environ.clear()
+            os.environ.update(old)
+
 
 class RunTests(HeadlessTestCase):
     def test_parallel_runs_return_in_input_order(self):
@@ -209,7 +248,8 @@ class RunTests(HeadlessTestCase):
         return proc.stdout.strip()
 
     def test_failures_fall_back_without_printing_the_output(self):
-        for mode, reason in (("exit1", "exit 1"), ("badjson", "output is not JSON"),
+        for mode, reason in (("exit1", "exit 1: boom second line"), ("exit2", "exit 2"),
+                             ("authfail", "exit 1: Not logged in · Please run /login"), ("badjson", "output is not JSON"),
                              ("iserror", "is_error result"), ("denied", "permission denied (Read)"),
                              ("noyaml", "no yaml block")):
             with self.subTest(mode=mode):
@@ -218,7 +258,7 @@ class RunTests(HeadlessTestCase):
     def test_one_failure_does_not_affect_the_others(self):
         proc = self.run_helper(self.block("code-simplifier", "security-engineer"),
                                env={"STUB_MODE_code_simplifier": "exit1"})
-        self.assertIn("<<<PAF-AGENT code-simplifier: fallback — exit 1>>>", proc.stdout)
+        self.assertIn("<<<PAF-AGENT code-simplifier: fallback — exit 1: boom second line>>>", proc.stdout)
         self.assertIn("<<<PAF-AGENT security-engineer: headless>>>", proc.stdout)
 
     def test_no_claude_on_path_falls_back(self):
@@ -310,6 +350,21 @@ class AgentToolsTests(unittest.TestCase):
         self.assertEqual(run({"result": yaml_report, "permission_denials": [{}]}),
                          (None, "permission denied (?)"))
         self.assertEqual(run({"result": yaml_report}), (yaml_report, None))
+
+    def test_a_non_zero_exit_carries_its_error_text_on_one_line(self):
+        classify = self.mod.classify
+        self.assertEqual(classify(2, "", False), (None, "exit 2"))
+        self.assertEqual(classify(1, "", False, "  a\n\tb \n"), (None, "exit 1: a b"))
+        self.assertEqual(classify(1, json.dumps({"result": "from\njson"}), False, "from stderr"),
+                         (None, "exit 1: from json"))
+        self.assertEqual(classify(1, json.dumps({"result": " "}), False, "from stderr"),
+                         (None, "exit 1: from stderr"))
+        self.assertEqual(classify(1, "not json", False, "err"), (None, "exit 1: err"))
+        _, reason = classify(1, "", False, "word\n" * 200)
+        text = reason[len("exit 1: "):]
+        self.assertEqual(len(text), self.mod.ERROR_TEXT_MAX)
+        self.assertTrue(text.endswith("…"))
+        self.assertNotIn("\n", reason)
 
 
 class InterruptTests(HeadlessTestCase):
