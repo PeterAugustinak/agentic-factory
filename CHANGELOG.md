@@ -5,6 +5,25 @@ All notable changes to PAF are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.42.0] - 2026-12-07
+
+### Changed
+
+- An epic's Core technical decisions now hold only decisions that bind the whole epic or project;
+  a decision only one planned issue implements is left out of the epic and settled when that issue
+  is created. `/paf:create-issues-from-epic` takes those issue-specific decisions from the
+  conversation when it runs in the session that discussed the epic, and otherwise raises them in
+  the issue's question phase or Open decisions (#185).
+- A planned issue's `Depends on:` line in an epic now lists earlier entries by number
+  (`Depends on: 2, 4`) instead of by topic, and `/paf:create-issues-from-epic` stops on any
+  dependency it cannot resolve to an earlier entry (#186).
+
+### Fixed
+
+- `implementation-verifier` runs the tests and UI check in the foreground with a 10-minute
+  timeout, and reports a failure instead of waiting when a command exceeds it, so a slow suite no
+  longer leaves the verifier stuck on a background command (#189).
+
 ## [0.41.0] - 2026-12-04
 
 ### Added
