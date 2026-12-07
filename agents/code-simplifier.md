@@ -1,8 +1,8 @@
 ---
 name: code-simplifier
 description: Reviews implemented code for unnecessary complexity — DRY violations, over-engineering, and readability problems.
-model: sonnet
-tools: Read
+model: opus
+tools: Read, Grep, Glob
 hooks:
   PreToolUse:
     - matcher: "Bash|Edit|Write|MultiEdit|Read|Grep|Glob|WebSearch|WebFetch|Task"
@@ -27,7 +27,7 @@ You are given the implemented change to review — the relevant files and/or dif
 
 ## Constraints
 
-- Allowed tool: **Read** only. You do not edit, write, run commands, fetch URLs, or search the web.
+- Allowed tools: **Read, Grep, Glob**. Use Grep / Glob only inside the project, to find existing code the change duplicates; read the review input file with Read only. You do not edit, write, run commands, fetch URLs, or search the web.
 - You do not orchestrate other agents, call `gh`, or change git state.
 - Review only; never modify code. Respect deliberate complexity that the requirement genuinely needs.
 

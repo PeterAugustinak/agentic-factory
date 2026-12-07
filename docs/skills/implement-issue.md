@@ -60,11 +60,11 @@ Legend: `[skill]` = orchestration and external I/O done by the skill itself in t
 | --- | --- | --- |
 | [`issue-validator`](../../agents/issue-validator.md) | 2 | Only for an issue without the `## For implementation agent` line: checks the approach's technical validity against official docs and the repository, and its completeness. |
 | [`implementation-verifier`](../../agents/implementation-verifier.md) | 7, 10, 11 | Runs the project's test command scoped to the changed area, plus the UI check command for a UI change; re-runs after each fix. |
-| [`senior-engineer-reviewer`](../../agents/senior-engineer-reviewer.md) | 8 | Reviews functional correctness. |
+| [`senior-engineer-reviewer`](../../agents/senior-engineer-reviewer.md) | 8 | Reviews functional correctness, tracing every caller, reader and writer of what changed, and performance. |
 | [`code-simplifier`](../../agents/code-simplifier.md) | 8 | Reviews for unnecessary complexity. |
 | [`security-engineer`](../../agents/security-engineer.md) | 8 | Reviews security. |
 | [`test-coverage-reviewer`](../../agents/test-coverage-reviewer.md) | 8 | Reviews for meaningful test coverage. |
-| [`conformance-reviewer`](../../agents/conformance-reviewer.md) | 8 | Reviews conformance to project rules, framework features and repository patterns. |
+| [`conformance-reviewer`](../../agents/conformance-reviewer.md) | 8 | Reviews conformance to project rules, framework features, existing project helpers and repository patterns. |
 | [`full-stack-dev`](../../agents/full-stack-dev.md) | 9, 10 | Triages the review findings and applies the worthwhile ones (9); fixes a re-verify failure (10). |
 | [`quality-assurer`](../../agents/quality-assurer.md) | 11 | Checks every acceptance criterion against the changed files. |
 

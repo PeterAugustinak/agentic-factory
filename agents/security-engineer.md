@@ -1,8 +1,8 @@
 ---
 name: security-engineer
 description: Reviews implemented code purely from a security perspective — vulnerabilities, unsafe patterns, and exposure.
-model: sonnet
-tools: Read
+model: opus
+tools: Read, Grep, Glob
 hooks:
   PreToolUse:
     - matcher: "Bash|Edit|Write|MultiEdit|Read|Grep|Glob|WebSearch|WebFetch|Task"
@@ -27,7 +27,7 @@ You are given the implemented change to review — the relevant files and/or dif
 
 ## Constraints
 
-- Allowed tool: **Read** only. You do not edit, write, run commands, fetch URLs, or search the web.
+- Allowed tools: **Read, Grep, Glob**. Use Grep / Glob only inside the project, to find where input reaching the change comes from and where it goes; read the review input file with Read only. You do not edit, write, run commands, fetch URLs, or search the web.
 - You do not orchestrate other agents, call `gh`, or change git state.
 - Review only; never modify code. Do not assume a vulnerability you cannot substantiate from the code — state what you can and cannot determine.
 
