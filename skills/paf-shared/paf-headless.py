@@ -13,7 +13,10 @@ Usage:
   paf-headless.py run --session <parent-session-id>   (agents and prompts on stdin)
 
 `probe` prints `HEADLESS=available TIMEOUT_MS=<n>` — `<n>` is the largest Bash
-timeout that applies — or `HEADLESS=unavailable — claude not found on PATH`.
+timeout that applies — or `HEADLESS=unavailable — <reason>`: `claude not found on
+PATH`, `claude is not signed in` (`claude auth status` exits 1), or `could not
+check the claude sign-in (<detail>)` (it fails to run, times out, or exits with
+any other code).
 
 `run` reads blocks from stdin, each opened by a line `<<<PAF-AGENT <name>>>>` and
 holding that agent's prompt verbatim up to the next such line or the end. It
@@ -25,6 +28,9 @@ prints one block per agent, in input order:
 or, for a run to re-run through the Agent tool, the single line
 
   <<<PAF-AGENT <name>: fallback — <reason>>>>
+
+A run that exits non-zero has the reason `exit <n>: <error text>` — the JSON
+`result` text, or else its stderr, on one line — or `exit <n>` when it gave none.
 
 Each run gets its own session id, registered under the parent session before it
 starts (`paf-report-cost.py`), so its transcript is priced into the parent run —
@@ -68,6 +74,11 @@ DEFAULT_TIMEOUT_MS = 120_000
 STOP_MARGIN_S = 30.0
 TERM_GRACE_S = 10.0
 
+# How long `probe` waits for `claude auth status`, and the longest error text a
+# fallback reason carries.
+AUTH_TIMEOUT_S = 30.0
+ERROR_TEXT_MAX = 300
+
 AGENT_LINE = re.compile(r"^<<<PAF-AGENT ([A-Za-z0-9._-]+)>>>$")
 YAML_FENCE = re.compile(r"^```yaml\s*$", re.MULTILINE)
 
@@ -88,9 +99,29 @@ def timeout_limit_ms() -> int:
                _env_ms("BASH_DEFAULT_TIMEOUT_MS", DEFAULT_TIMEOUT_MS))
 
 
+def auth_problem(claude: str):
+    """None when `claude auth status` says the CLI is signed in (exit 0), else why
+    headless runs cannot be used."""
+    try:
+        proc = subprocess.run([claude, "auth", "status"], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              timeout=AUTH_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return "could not check the claude sign-in (claude auth status timed out)"
+    except OSError:
+        return "could not check the claude sign-in (claude auth status could not run)"
+    if proc.returncode == 0:
+        return None
+    if proc.returncode == 1:
+        return "claude is not signed in"
+    return f"could not check the claude sign-in (claude auth status exited {proc.returncode})"
+
+
 def cmd_probe(_args) -> int:
-    if shutil.which("claude") is None:
-        print("HEADLESS=unavailable — claude not found on PATH")
+    claude = shutil.which("claude")
+    problem = "claude not found on PATH" if claude is None else auth_problem(claude)
+    if problem:
+        print(f"HEADLESS=unavailable — {problem}")
     else:
         print(f"HEADLESS=available TIMEOUT_MS={timeout_limit_ms()}")
     return 0
@@ -183,12 +214,28 @@ def load_cost_helper():
     return module
 
 
-def classify(proc_returncode, stdout: str, stopped: bool):
+def error_text(stdout: str, stderr: str) -> str:
+    """A failed run's error on one line: the JSON `result` text, else its stderr,
+    cut to ERROR_TEXT_MAX characters; empty when it gave neither."""
+    try:
+        data = json.loads(stdout)
+    except ValueError:
+        data = None
+    result_text = data.get("result") if isinstance(data, dict) else None
+    text = " ".join((result_text if isinstance(result_text, str) else "").split())
+    text = text or " ".join(stderr.split())
+    if len(text) > ERROR_TEXT_MAX:
+        text = text[:ERROR_TEXT_MAX - 1] + "…"
+    return text
+
+
+def classify(proc_returncode, stdout: str, stopped: bool, stderr: str = ""):
     """(report, None) for a clean run, (None, reason) for a fallback."""
     if stopped:
         return None, "stopped before the Bash time limit"
     if proc_returncode != 0:
-        return None, f"exit {proc_returncode}"
+        text = error_text(stdout, stderr)
+        return None, f"exit {proc_returncode}: {text}" if text else f"exit {proc_returncode}"
     try:
         data = json.loads(stdout)
     except ValueError:
@@ -216,6 +263,7 @@ class Run:
         self.proc = None      # None: never started
         self.reason = None    # why the run is a fallback; None while it may still be clean
         self.out = []
+        self.err = []
         self.threads = []
         self.stopped = False  # stopped by this helper at the deadline
 
@@ -224,11 +272,12 @@ class Run:
         # interrupt that kills the call's process group) reaches the run too; the
         # helper stops a run's process tree itself (`_tree`).
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.DEVNULL, text=True)
+                                     stderr=subprocess.PIPE, text=True)
         # Prompt and output go through threads, so a large prompt or report can
         # never deadlock a run on a full pipe.
         self.threads = [threading.Thread(target=self._feed, daemon=True),
-                        threading.Thread(target=self._drain, daemon=True)]
+                        threading.Thread(target=self._drain, args=(self.proc.stdout, self.out), daemon=True),
+                        threading.Thread(target=self._drain, args=(self.proc.stderr, self.err), daemon=True)]
         for t in self.threads:
             t.start()
 
@@ -239,8 +288,9 @@ class Run:
         except OSError:
             pass
 
-    def _drain(self):
-        self.out.append(self.proc.stdout.read())
+    @staticmethod
+    def _drain(pipe, sink):
+        sink.append(pipe.read())
 
     def running(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
@@ -384,7 +434,8 @@ def cmd_run(args) -> int:
         for t in run.threads:
             t.join(timeout=max(0.0, join_end - time.monotonic()))
         if run.proc is not None:
-            report, run.reason = classify(run.proc.returncode, "".join(run.out), run.stopped)
+            report, run.reason = classify(run.proc.returncode, "".join(run.out), run.stopped,
+                                           "".join(run.err))
         else:
             report = None
         if report is None:
