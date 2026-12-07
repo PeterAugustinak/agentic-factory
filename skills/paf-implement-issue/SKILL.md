@@ -147,11 +147,11 @@ First decide whether the change **touches UI**: any created or modified path is 
 
 **9. Deep review — in parallel (agents).**
 Start **all** review agents concurrently — one helper `run` call carrying all five ("Starting agents") — each given the **same review input file** (below), which holds the issue body exactly as fetched and the implemented change:
-- `senior-engineer-reviewer` (functional correctness),
+- `senior-engineer-reviewer` (functional correctness, including every caller, reader and writer of what changed, and performance),
 - `code-simplifier` (unnecessary complexity),
 - `security-engineer` (security),
 - `test-coverage-reviewer` (meaningful test coverage),
-- `conformance-reviewer` (conformance to project rules, framework features, and repository patterns).
+- `conformance-reviewer` (conformance to project rules, framework features, existing project helpers, and repository patterns).
 
 **How to supply the input — the review input file.** Never paste the issue body, the change manifest, or how to read them into a reviewer prompt, and never summarize them for a reviewer: a shared helper writes them, straight from the commands' output, into one file under the user's `~/.claude/paf/review-input/` (never in the project), and every reviewer `Read`s that file (`docs/architecture.md` §4, Input delivery). First write it — `<base-branch>` the base branch defined in the project instructions, `<issue-number>` as in step 1:
 
