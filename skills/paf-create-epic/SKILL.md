@@ -14,7 +14,7 @@ hooks:
 
 # create-epic
 
-Turn a discussed topic that is too big for one issue into an **epic**: it names the topic, records the technical decisions already made, and lists the future issues in implementation order, so a later `/paf:create-issue` run can take it as input. This is a **helper skill**, outside the feature pipeline. An epic is never implemented itself — its issues are — so it has no acceptance criteria and no `## For implementation agent` section. This run never creates, adds, attaches or links any issue: none exists yet.
+Turn a discussed topic that is too big for one issue into an **epic**: it names the topic, records the technical decisions that bind the whole epic, and lists the future issues in implementation order, so a later `/paf:create-issue` run can take it as input. This is a **helper skill**, outside the feature pipeline. An epic is never implemented itself — its issues are — so it has no acceptance criteria and no `## For implementation agent` section. This run never creates, adds, attaches or links any issue: none exists yet.
 
 On GitLab the epic is a native **group-level epic**, in the group that holds the origin project. GitHub has no epic entity, so there it is an **issue**. When the GitLab namespace cannot host an epic, the run stops and posts nothing — it never falls back to a GitLab issue.
 

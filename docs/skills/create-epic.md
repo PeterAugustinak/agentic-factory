@@ -4,7 +4,7 @@ Human-facing documentation for the `create-epic` skill. The operational definiti
 
 ## Purpose
 
-Capture a topic that spans a whole feature — too big for one issue — as an **epic**, after you have discussed it. The epic names the topic, records the technical decisions already made, and lists the future issues in implementation order, so a later `/paf:create-issue` run can take it as input. `create-epic` is a **helper skill**: you invoke it yourself, outside the feature pipeline.
+Capture a topic that spans a whole feature — too big for one issue — as an **epic**, after you have discussed it. The epic names the topic, records the technical decisions that bind the whole epic, and lists the future issues in implementation order, so a later `/paf:create-issue` run can take it as input. `create-epic` is a **helper skill**: you invoke it yourself, outside the feature pipeline.
 
 An epic is never implemented itself — its issues are. It has no acceptance criteria and no `## For implementation agent` section, and the skill never creates, attaches or links any issue to it.
 
@@ -19,7 +19,7 @@ Run it at the end of the discussion: the conversation is the main input, and the
 ## What it posts
 
 - **Title** — a noun phrase naming the topic (for example `MCP solution for …`), not an imperative like an issue's.
-- **Body**, in this order: `## Problem`, `## Goal`, `## Approach`, `## Core technical decisions`, `## Planned issues` (numbered, in implementation order; each a topic and 2–3 sentences, with a `Depends on: <topic>` line only where a part really needs another), and `## Sources`.
+- **Body**, in this order: `## Problem`, `## Goal`, `## Approach`, `## Core technical decisions` (only decisions that bind the whole epic — libraries, architecture, protocols and similar cross-cutting choices; a decision only one planned issue implements is left out of the epic and settled when that issue is created), `## Planned issues` (numbered, in implementation order; each a topic and 2–3 sentences, with a `Depends on: <topic>` line only where a part really needs another), and `## Sources`.
 
 Where it goes:
 

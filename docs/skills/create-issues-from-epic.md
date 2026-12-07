@@ -14,13 +14,13 @@ The epic's list **is the split**: you confirmed it when the epic was created, so
 /paf:create-issues-from-epic <epic-number>
 ```
 
-The number is the epic's number on GitLab, or the epic issue's number on GitHub. The epic is the only input; the conversation is not used.
+The number is the epic's number on GitLab, or the epic issue's number on GitHub. The epic is the main input. Run in the same session as the epic's discussion, the conversation also supplies the issue-specific technical decisions the epic leaves out; the epic wins where they disagree.
 
 ## How it works
 
 1. **Check the input.** The argument must be a plain number; otherwise the skill stops.
 2. **Read the epic.** `paf-vcs view-epic` reads the epic — a group epic of the project's group on GitLab, an issue on GitHub (a pull request is refused) — and says whether any issue is already attached to it. The skill stops, posting nothing, when the epic cannot be read, when it already has attached issues (a run created them before; create any missing one with `/paf:create-issue`), or when it is not in the format `/paf:create-epic` posts: a `## Planned issues` list of `<n>. **<topic>** — <description>` entries, each `Depends on:` naming an earlier entry.
-3. **Draft, validate, resolve and post.** The skill runs the issue core it shares with `/paf:create-issue` ([`issue-core.md`](../../skills/paf-shared/issue-core.md)), with one part per list entry, in the list's order. Each part is drafted from the epic's Problem, Goal, Approach, Core technical decisions and Sources, its own entry, and the earlier entries with their drafts. Validation, the single question phase for crucial decisions, and posting are the core's, exactly as in a `/paf:create-issue` split run. The issues are posted in the list's order; an entry's `Depends on:` lines become `Depends on #N` lines, and an entry without one gets `Related to #N` lines.
+3. **Draft, validate, resolve and post.** The skill runs the issue core it shares with `/paf:create-issue` ([`issue-core.md`](../../skills/paf-shared/issue-core.md)), with one part per list entry, in the list's order. Each part is drafted from the epic's Problem, Goal, Approach, Core technical decisions and Sources, its own entry, the earlier entries with their drafts, and the issue-specific decisions the conversation settles when it holds the epic's discussion. Decisions neither the epic nor the conversation settles go through the core: crucial ones to the question phase, others to Open decisions. Validation, the single question phase for crucial decisions, and posting are the core's, exactly as in a `/paf:create-issue` split run. The issues are posted in the list's order; an entry's `Depends on:` lines become `Depends on #N` lines, and an entry without one gets `Related to #N` lines.
 4. **Attach.** `paf-vcs add-to-epic` attaches each posted issue to the epic: a child issue on GitLab, a sub-issue on GitHub. A failed attach leaves the issue posted and the run goes on; it is listed at the end so you can attach it by hand.
 5. **Report.** The issue URLs, any `Not attached:` line, then the run's cost.
 

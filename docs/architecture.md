@@ -755,22 +755,22 @@ Implemented — see [`docs/skills/create-issues-from-epic.md`](skills/create-iss
 
 **Epics drafted by a helper skill**
 
-- **Decision:** `create-epic` is a helper skill that turns a discussed topic spanning a whole feature into an epic: a noun-phrase title, then Problem, Goal, Approach, Core technical decisions, the planned issues in implementation order, and Sources. It has no acceptance criteria and no agent section, and it never creates or links issues. It reuses `issue-writer` and `issue-validator` through an Epic mode and an Epic scope in their definitions instead of adding agents. As implemented: `skills/paf-create-epic/SKILL.md`, and the Epic mode and Epic scope of `agents/issue-writer.md` and `agents/issue-validator.md`.
-- **Why:** It is used rarely and sits outside the pipeline (§2, Three skill kinds). An epic names a topic, not a task, and is never implemented itself — its issues are — so it carries only what the later `create-issues-from-epic` run needs. The breakdown follows the same INVEST rule as `create-issue`'s split triage, so that run can take the list as its split. Drafting and fact-checking are the same skills as for an issue, as with `upgrade-issue-to-paf`, which reuses `issue-writer` the same way.
+- **Decision:** `create-epic` is a helper skill that turns a discussed topic spanning a whole feature into an epic: a noun-phrase title, then Problem, Goal, Approach, Core technical decisions (only the decisions that bind the whole epic), the planned issues in implementation order, and Sources. It has no acceptance criteria and no agent section, and it never creates or links issues. It reuses `issue-writer` and `issue-validator` through an Epic mode and an Epic scope in their definitions instead of adding agents. As implemented: `skills/paf-create-epic/SKILL.md`, and the Epic mode and Epic scope of `agents/issue-writer.md` and `agents/issue-validator.md`.
+- **Why:** It is used rarely and sits outside the pipeline (§2, Three skill kinds). An epic names a topic, not a task, and is never implemented itself — its issues are — so it carries only what the later `create-issues-from-epic` run needs. A decision only one planned issue implements is left out of the epic, so it is stated once, in that issue, when it is created. The breakdown follows the same INVEST rule as `create-issue`'s split triage, so that run can take the list as its split. Drafting and fact-checking are the same skills as for an issue, as with `upgrade-issue-to-paf`, which reuses `issue-writer` the same way.
 - **Source:** #176; (33).
 
 ### Issues from an epic (`create-issues-from-epic`)
 
 **A helper skill creates an epic's issues**
 
-- **Decision:** `create-issues-from-epic` is a helper skill that takes an epic's number, reads the epic, and creates every issue its planned-issues list names in one run: the list is the split, its order is the posting order, and its "Depends on" lines become `Depends on #N` link lines. Each part is drafted from the epic's description, its own entry, and the earlier entries with their drafts. Each posted issue is attached to the epic natively. It reports cost with the per-issue ledger split of a `create-issue` split run. As implemented: `skills/paf-create-issues-from-epic/SKILL.md`.
+- **Decision:** `create-issues-from-epic` is a helper skill that takes an epic's number, reads the epic, and creates every issue its planned-issues list names in one run: the list is the split, its order is the posting order, and its "Depends on" lines become `Depends on #N` link lines. Each part is drafted from the epic's description, its own entry, and the earlier entries with their drafts, and — in the same session as the epic's discussion — the issue-specific decisions the conversation settles. Each posted issue is attached to the epic natively. It reports cost with the per-issue ledger split of a `create-issue` split run. As implemented: `skills/paf-create-issues-from-epic/SKILL.md`.
 - **Why:** A separate skill keeps `create-issue` free of epic-specific input handling. The developer confirmed the breakdown with the INVEST rule when the epic was created, so asking again would repeat a settled decision; creating all issues in one run is what lets each be drafted knowing what the earlier ones do. The run is otherwise `create-issue`'s, so it runs the shared core (§2, Shared issue core).
 - **Source:** #178; #176; #177; (33).
 
 **No split confirmation and no step-1 decision gate**
 
 - **Decision:** The run asks no question before drafting. Crucial decisions come only through the core's single question phase; every other open choice goes to an issue's Open decisions.
-- **Why:** The epic's core technical decisions and its list were settled with the developer at epic creation; what an individual issue still leaves open surfaces as a writer `Undecided:` warning or a validator `Uncovered:` blocker, which the core already asks about.
+- **Why:** Epic-wide decisions and the list were settled at epic creation; issue-specific ones come from the shared session, and what remains open is the core's existing channel (question phase or Open decisions).
 - **Source:** #178.
 
 **GitLab: child issues through the Epic Issues REST API**

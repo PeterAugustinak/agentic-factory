@@ -70,18 +70,18 @@ If every subsection would be empty, the block holds the single line `None.`
 
 ### Epic mode
 
-An epic names a topic that spans several future issues. It is never implemented itself — its issues are — so it records the decisions already made and the planned issues, and nothing more.
+An epic names a topic that spans several future issues. It is never implemented itself — its issues are — so it records the decisions that bind the whole epic and the planned issues, and nothing more.
 
 - **Title** — a **noun phrase** naming the topic (e.g. `MCP solution for …`), never an imperative statement and never `Bug:`.
 - **Body** — these sections, always present, in this order:
   1. `## Problem` — as in the Issue template.
   2. `## Goal` — as in the Issue template.
   3. `## Approach` — as in the Issue template; slightly longer only when the case really needs it.
-  4. `## Core technical decisions` — a `-` list of the technical decisions already made (for example the libraries or technologies to use), each with its reason when the input states one.
+  4. `## Core technical decisions` — a `-` list of the technical decisions already made that bind the whole epic or project — libraries, architecture, protocols and similar cross-cutting choices — each with its reason when the input states one. A decision only one planned issue implements is left out of the epic completely: not in this section and not in that issue's entry description; it is settled when that issue is created.
   5. `## Planned issues` — a numbered list of the future issues, in implementation order. Each entry is `1. **<topic>** — <2–3 sentences>`, followed by an indented line `Depends on: <topic>` only when that part genuinely needs another part, never otherwise. The breakdown follows INVEST (Bill Wake, "INVEST in Good Stories, and SMART Tasks", 2003), the rule `/paf:create-issue` splits by: each part is Independent, Valuable, Small and Testable on its own. A layer split is allowed when that layer has value and is testable on its own; never a part that does not work alone.
   6. `## Sources` — a `-` list of links: documentation, the proof-of-concept repository, and anything a later `/paf:create-issue` run will need. The single line `None.` when there is none.
 - **No** acceptance criteria and **no** `## For implementation agent` section or `<details>` block.
-- **Never decide anything yourself.** A choice the input leaves open is named, undecided, in the description of the part it belongs to. Epic mode raises no `Undecided:` warnings: `issues` is `[]`.
+- **Never decide anything yourself.** A choice the input leaves open follows the same test: one that binds the whole epic is named, undecided, under Core technical decisions; one only one planned issue implements is left out. Epic mode raises no `Undecided:` warnings: `issues` is `[]`.
 - When the caller passes a prior epic and a requested change, apply only that change and every edit it entails; keep the rest of the epic verbatim.
 - `summary` holds the title and the body; no labels. The Markdown rule above applies.
 
