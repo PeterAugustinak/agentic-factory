@@ -19,7 +19,7 @@ Run it at the end of the discussion: the conversation is the main input, and the
 ## What it posts
 
 - **Title** — a noun phrase naming the topic (for example `MCP solution for …`), not an imperative like an issue's.
-- **Body**, in this order: `## Problem`, `## Goal`, `## Approach`, `## Core technical decisions` (only decisions that bind the whole epic — libraries, architecture, protocols and similar cross-cutting choices; a decision only one planned issue implements is left out of the epic and settled when that issue is created), `## Planned issues` (numbered, in implementation order; each a topic and 2–3 sentences, with a `Depends on: <topic>` line only where a part really needs another), and `## Sources`.
+- **Body**, in this order: `## Problem`, `## Goal`, `## Approach`, `## Core technical decisions` (only decisions that bind the whole epic — libraries, architecture, protocols and similar cross-cutting choices; a decision only one planned issue implements is left out of the epic and settled when that issue is created), `## Planned issues` (numbered, in implementation order; each a topic and 2–3 sentences, with a `Depends on: <n>, <n>` line — the plain numbers of the earlier entries it needs, on its own line — only where a part really needs another), and `## Sources`.
 
 Where it goes:
 
