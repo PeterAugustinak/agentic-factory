@@ -68,11 +68,11 @@ Show **only** the list of planned issues, in exactly this format:
 
 ```
 1. <topic>: <description>
-   Depends on: <topic>
+   Depends on: <n>, <n>
 2. <topic>: <description>
 ```
 
-The shown list is the body's `## Planned issues` entries with only the bold and dash markup changed (`**<topic>** — <description>` becomes `<topic>: <description>`), so it cannot drift from what is posted. The `Depends on:` line appears only under an entry that has one. When the to-resolve list (step 3) is not empty, add after the list a blank line, the line `To resolve:` and one `- <finding>` line per item; when it is empty, show nothing else. Then ask with `AskUserQuestion`, options `Post as shown` and `Stop without posting`; the developer types changes, and the resolution of any listed item, through its free-text option.
+The shown list is the body's `## Planned issues` entries with only the markup changed (`**<topic>** — <description>` becomes `<topic>: <description>`, and the trailing `\` before a `Depends on:` line is dropped), so it cannot drift from what is posted. The `Depends on:` line appears only under an entry that has one. When the to-resolve list (step 3) is not empty, add after the list a blank line, the line `To resolve:` and one `- <finding>` line per item; when it is empty, show nothing else. Then ask with `AskUserQuestion`, options `Post as shown` and `Stop without posting`; the developer types changes, and the resolution of any listed item, through its free-text option.
 - **Changes typed** → re-invoke `issue-writer` (step 2) with the current epic and the requested changes, telling it to apply only those and every edit they entail and to keep the rest verbatim; parse its output as in step 2. Identify which parts and claims changed against the prior draft — not which lines — and re-invoke `issue-validator` scoped to **only those**, telling it the rest was already validated. Route its findings as in step 3. A to-resolve item stays listed unless the developer's change addressed it. Show the list again and ask again, with no limit, until the developer chooses an option.
 - **`Post as shown`** → continue to step 6. Any item still listed under `To resolve:` is accepted by this choice and posted as drafted.
 - **`Stop without posting`, or no answer** (the prompt is dismissed, times out, or returns no selection) → **STOP**: post nothing and print the drafted epic so it is not lost.
