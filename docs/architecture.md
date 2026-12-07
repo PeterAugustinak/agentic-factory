@@ -657,6 +657,19 @@ Implemented — see [`docs/skills/create-issues-from-epic.md`](skills/create-iss
 - **Why:** Server-side tests cannot observe rendering, so for a UI change they alone would claim a verification never performed. Running it regardless of the tests lets one fix pass see every failure. Project-defined because browser tools are not reliably available in every session, which pages and element states to check is project knowledge, and rendering in PAF would break project-agnostic skills and the zero-dependency rule.
 - **Source:** #83.
 
+**An explicit timeout for the verifier's commands**
+
+- **Decision:** `implementation-verifier` sets an explicit Bash `timeout` on its commands instead of relying on a hook exception for the session's background-output directory. The hook's read-outside-root rule (§3) gets no exception for the session's background-output directory. As implemented: `agents/implementation-verifier.md`.
+- **Why:**
+  - A foreground Bash command that reaches its timeout (default 120 s) moves to the background, and its output goes to a file outside the project(12). Reading that file meets the hook's read-outside-root `ask`, a mid-run prompt, and in a headless run a denial and a fallback (§2, Headless agent runs). A measured `python3 -m unittest` run of this repository took 167 s (#189).
+  - 600000 ms is the default effective ceiling for a foreground Bash command, `BASH_MAX_TIMEOUT_MS`(31), so a run that finishes within the headless helper's budget completes in the foreground.
+  - The location of the background-output directory is undocumented; widening a security check onto an undocumented path is a guess.
+- **Source:** (12) (31), #189.
+- **Accepted risk:**
+  - A suite slower than the timeout, or than the helper's budget, still does not finish in the foreground: it is reported as a failure or falls back to the Agent tool, as before.
+  - A background subagent's command can move to the background after 180 s, before its timeout(12), so when the Agent-tool fallback runs the verifier in the background the explicit timeout does not prevent the prompt.
+  - With `BASH_MAX_TIMEOUT_MS` set lower, the tool caps the 600000 ms; with `BASH_DEFAULT_TIMEOUT_MS` set higher, the fixed value is shorter than the effective maximum.
+
 **Implementation-defined**
 
 - **Decision:** How the affected area or module is determined (e.g. derived from the builder's reported `artifacts` plus project conventions) and the exact scoped and full commands are **project-specific and sourced from the project instructions** (§6) — not fixed by this architecture.

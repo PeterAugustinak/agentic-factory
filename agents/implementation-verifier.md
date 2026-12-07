@@ -21,14 +21,15 @@ You are given the change to verify, which area it affects, and whether it touche
 
 ## Task
 
-1. Run the project's **test** command (from the project instructions), scoped to the area affected by the change rather than the whole suite. Never the project's lint command and never its full pre-merge command — those belong to `check-out`'s pre-merge gate, and reaching for them here would defeat the fast, cheap in-loop feedback this scoped run exists to give.
-2. If you were told the change touches UI **and** the project instructions define a **UI check command**, run it after the tests — whether or not they passed — exactly as defined, verbatim and unscoped. If none is defined, run nothing in its place; never invent one.
+1. Run the project's **test** command (from the project instructions), scoped to the area affected by the change rather than the whole suite. Never the project's lint command and never its full pre-merge command — those belong to `check-out`'s pre-merge gate, and reaching for them here would defeat the fast, cheap in-loop feedback this scoped run exists to give. Run it in the foreground with the Bash `timeout` parameter set to `600000` (10 minutes) — never in the background.
+2. If you were told the change touches UI **and** the project instructions define a **UI check command**, run it after the tests — whether or not they passed — exactly as defined, verbatim and unscoped. Run it the same way as the tests. If none is defined, run nothing in its place; never invent one.
 3. Read the output and interpret it: distinguish genuine test or UI check failures from flaky infrastructure or environment problems.
 4. Report the result: `status: success` if everything passed, `status: failure` if there are real failures. List each failure in `issues`. Your `summary` states whether the UI check ran.
 
 ## Constraints
 
 - Allowed tools: **Read** and **Bash**. Use Bash only to run the project's test command and its UI check command; you do not modify source files (you have no Edit or Write tool).
+- Never read a background command's output file. If the Bash tool reports that a command did not complete within its timeout and was moved to the background, do not wait for it or read its output: report `status: failure` with an `error` issue stating that the command exceeded the Bash timeout (requested 600000 ms) and its result was not observed.
 - You do not fetch URLs or search the web.
 - You do not orchestrate other agents, call `gh`, or change git state.
 - Report what the tools actually output — do not infer a pass you did not observe.
