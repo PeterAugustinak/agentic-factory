@@ -154,6 +154,13 @@ A record contains no step-by-step flow, no output format, and no command line.
 - **Why:** The sweep is inherent to authoring a change, so it binds whichever owner authors it — here the main-thread plan→build path, the dominant authoring path and the one that writes the plan's edits. The `ExitPlanMode` gate is where the developer sees the swept occurrences before any write.
 - **Source:** PAF design choice; no external source.
 
+**The main-thread impact trace**
+
+- **Decision:** Plan mode traces the impact of every change and reuses an existing project helper before adding new logic, and the developer sees the result at the approval gate. As implemented: `skills/paf-implement-issue/SKILL.md`, steps 4–5.
+- **Why:** The sweep catches restated facts, not behaviour. In a real Django + Vue run, seven defects reached the merge request; most were impact defects visible by searching who calls, reads or handles what the plan changed, and one a hand-written check duplicating an existing property. Planning is the earliest and cheapest point to find them: before any code exists, in the context that will build the fix, and in front of the developer at the approval gate. The deep reviewers trace callers too (§1, Code reviewers on the top model), but only after the code is built.
+- **Source:** #180, #182, the measured run above.
+- **Accepted risk:** The trace adds searches and plan length to the main thread, the most expensive part of a run (§2, Turn discipline in the plan→build phase); search output stays at `file:line` or counts.
+
 **The review tail, and why there are two fix-owners**
 
 - **Decision:** The deep review — rounds of the review agents, a builder agent's triage of their findings, and re-verification (§5, Review rounds) — sits in `implement-issue`, before the hand-off, not in `check-out` (`skills/paf-implement-issue/SKILL.md`, steps 9–11). Its two fix loops have two owners: the verify-fix loop stays in the main thread, and the review-fix loop is delegated to a builder agent. The acceptance loop that closes the run (§5) stays in the main thread. `implement-issue` owns producing correct, clean, reviewed code; `check-out` owns confirming and shipping it (§5).
