@@ -5,6 +5,31 @@ All notable changes to PAF are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.43.0] - 2026-12-14
+
+### Added
+
+- The `/paf:implement-issue` plan now always carries an `Impact` part: for every function, piece of
+  state, or server response the change alters, it lists each caller, reader, writer, or handler it
+  reaches and how the plan handles it, plus any existing project helper reused instead of new
+  logic (#182).
+
+### Changed
+
+- `/paf:implement-issue` reviews the change in rounds until no open `severity: error` finding
+  remains, at most three rounds, instead of reviewing it exactly once; the hand-off gathers the
+  behaviour changes and skipped errors of every round (#181).
+- The five implement-issue review agents run on opus and can search the project. The senior
+  engineer reviewer now traces callers, readers, and writers and checks performance, the
+  conformance reviewer flags re-implemented project helpers, and the test-coverage reviewer flags
+  uncovered new error paths, async paths, and state changes as errors (#180).
+
+### Fixed
+
+- `/paf:implement-issue` stops at its first step when the `claude` CLI is missing or signed out,
+  instead of silently falling back to running agents through the Agent tool; a failed headless
+  agent run's fallback reason now includes its error text (#188).
+
 ## [0.42.0] - 2026-12-07
 
 ### Changed
