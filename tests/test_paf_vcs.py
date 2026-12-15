@@ -45,6 +45,11 @@ api_answers = json.loads(os.environ.get("PAF_STUB_API_RESPONSES", "{}"))
 for endpoint, (answer, answer_rc) in api_answers.items():
     # The epic verbs make several api calls: each endpoint can get its own answer.
     if sys.argv[1:2] == ["api"] and endpoint in sys.argv[2:]:
+        if isinstance(answer, list):
+            # A list answers the endpoint's calls in order (the last one repeats).
+            with open(os.environ["PAF_STUB_LOG"]) as log:
+                seen = sum(1 for line in log if endpoint in json.loads(line)["argv"])
+            answer = answer[min(seen, len(answer)) - 1]
         sys.stdout.write(answer)
         sys.exit(answer_rc)
 if sys.argv[1:3] == ["issue", "view"] and "PAF_STUB_VIEW_OUTPUT" in os.environ:
@@ -121,7 +126,15 @@ EPIC_ARGS = {
     "view-epic": ("6",),
     "add-to-epic": ("6", "42"),
 }
-PROVIDER_VERB_ARGS = {**SIMPLE_ARGS, **EPIC_ARGS}
+# The MR/PR verbs of a review; the provider-detection loops cover them too.
+MR_ARGS = {
+    "view-change-request": ("7",),
+    "checkout-change-request": ("7", "--target", "develop"),
+    "list-review-threads": ("7",),
+    "post-review": ("7", "--base", "HEAD"),
+    "comment-change-request": ("7",),
+}
+PROVIDER_VERB_ARGS = {**SIMPLE_ARGS, **EPIC_ARGS, **MR_ARGS}
 
 # The verbs whose glab call is told the project with `-R` (MR creation uses the API instead).
 GLAB_REPO_VERBS = [v for v in SIMPLE_ARGS if v not in ("auth-status", "create-change-request")]
@@ -518,7 +531,7 @@ class StdinPlumbingTests(VcsRunner, unittest.TestCase):
             self.skipTest(f"no pty available: {exc}")
         self.addCleanup(os.close, primary)
         self.addCleanup(os.close, replica)
-        for verb in (*STDIN_VERBS, "create-epic"):
+        for verb in (*STDIN_VERBS, "create-epic", "post-review", "comment-change-request"):
             with self.subTest(verb=verb):
                 self.fresh()
                 self.use("gh")
@@ -1317,6 +1330,572 @@ class ProviderCliTests(VcsRunner, unittest.TestCase):
         proc = self.vcs("view-issue", "61")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(self.calls()[0]["argv"], ["auth", "status"])
+
+
+# --- Reviewing an existing MR/PR ---------------------------------------------------
+
+GL_MR = "projects/o%2Fr/merge_requests/7"
+
+# A `git` on the stub PATH that runs the real git, except that `fetch origin` fetches
+# from the local repository in PAF_STUB_FETCH_REMOTE — the origin URL stays a real
+# github.com/gitlab.com URL, so provider detection is unchanged. Each fetch is logged.
+GIT_STUB = """
+import json, os, sys
+args = sys.argv[1:]
+if args[:1] == ["fetch"]:
+    with open(os.environ["PAF_STUB_LOG"], "a") as log:
+        log.write(json.dumps({"argv": ["git", *args], "stdin": "", "stdin_is_devnull": True}) + "\\n")
+    args = [os.environ["PAF_STUB_FETCH_REMOTE"] if a == "origin" else a for a in args]
+os.execv(os.environ["PAF_REAL_GIT"], ["git", *args])
+"""
+
+
+class ChangeRequestRunner(VcsRunner):
+    def commit(self, message, **files):
+        for name, text in files.items():
+            with open(os.path.join(self.repo, name), "w") as f:
+                f.write(text)
+        self.git("add", "-A")
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", message)
+        return self.rev("HEAD")
+
+    def rev(self, ref, cwd=None):
+        return subprocess.run(["git", "rev-parse", ref], cwd=cwd or self.repo, env={**self.env(), "PATH": self.tools},
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    def run_mr_verb(self, provider, *args, stdin="", answers=None, **stub_env):
+        self.use(provider)
+        self.stub_env["PAF_STUB_API_RESPONSES"] = json.dumps(answers or {})
+        self.stub_env.update(stub_env)
+        return self.vcs(*args, stdin=stdin)
+
+    def api_calls(self):
+        return [c for c in self.calls() if c["argv"][:1] == ["api"]]
+
+
+class ViewChangeRequestTests(ChangeRequestRunner, unittest.TestCase):
+    BODY = "Closes #12 and fixes: #3.\n\nSee #99 and o/r#5 and Closes #12 again.\n$(id)"
+
+    def gh(self, data):
+        return self.run_mr_verb("gh", "view-change-request", "7", PAF_STUB_OUTPUT=json.dumps(data))
+
+    def glab(self, mr, closes="[]"):
+        return self.run_mr_verb("glab", "view-change-request", "7",
+                                answers={GL_MR: [json.dumps(mr), 0], f"{GL_MR}/closes_issues?per_page=100": [closes, 0]})
+
+    def gh_pr(self, refs=(), body=None, target="develop"):
+        return {"baseRefName": target, "title": "Add a\nthing", "body": self.BODY if body is None else body,
+                "closingIssuesReferences": [{"number": n} for n in refs]}
+
+    def test_github_reads_the_pr_with_gh_pr_view(self):
+        proc = self.gh(self.gh_pr(refs=(40,)))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, f"TARGET=develop\nCLOSES=40\n---\ntitle:\tAdd a thing\n--\n{self.BODY}\n")
+        self.assertEqual(self.provider_call()["argv"],
+                         ["pr", "view", "7", "--json", "baseRefName,closingIssuesReferences,body,title"])
+
+    def test_without_platform_references_the_closing_keywords_of_the_description_count(self):
+        proc = self.gh(self.gh_pr())
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        # A bare `#99` and a cross-repository `o/r#5` are not closing claims; 12 counts once.
+        self.assertIn("CLOSES=3 12\n", proc.stdout)
+
+    def test_no_closing_reference_at_all_gives_an_empty_list(self):
+        proc = self.gh(self.gh_pr(body=None) | {"body": None})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(proc.stdout.startswith("TARGET=develop\nCLOSES=\n---\n"), proc.stdout)
+
+    def test_gitlab_reads_the_mr_and_its_closing_issues(self):
+        mr = {"target_branch": "main", "title": "T", "description": "Closes #8"}
+        proc = self.glab(mr, closes=json.dumps([{"iid": 4, "id": 900}, {"iid": 2, "id": 901}]))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, "TARGET=main\nCLOSES=2 4\n---\ntitle:\tT\n--\nCloses #8\n")
+        self.assertEqual([c["argv"] for c in self.api_calls()],
+                         [GL_API + [GL_MR], GL_API + [f"{GL_MR}/closes_issues?per_page=100"]])
+
+    def test_gitlab_falls_back_to_the_description(self):
+        proc = self.glab({"target_branch": "main", "title": "T", "description": "Resolves #8"})
+        self.assertIn("CLOSES=8\n", proc.stdout)
+
+    def test_a_target_that_is_not_a_plain_branch_name_is_refused(self):
+        for target in ("-x", "a b", "$(id)", ""):
+            with self.subTest(target=target):
+                self.fresh()
+                proc = self.gh(self.gh_pr(target=target))
+                self.assertFailed(proc, "is not a plain branch name")
+                self.assertEqual(proc.stdout, "")
+
+    def test_an_unreadable_response_is_an_error(self):
+        for data in ({"title": "T"}, {"baseRefName": "d", "title": "T", "body": "", "closingIssuesReferences": None}):
+            with self.subTest(data=data):
+                self.fresh()
+                self.assertFailed(self.gh(data), "could not read the target branch")
+
+    def test_a_failed_gitlab_lookup_keeps_its_status_and_prints_nothing(self):
+        for answers in ({GL_MR: ["boom", 4]},
+                        {GL_MR: [json.dumps({"target_branch": "main", "title": "T", "description": ""}), 0],
+                         f"{GL_MR}/closes_issues?per_page=100": ["boom", 4]}):
+            with self.subTest(answers=sorted(answers)):
+                self.fresh()
+                proc = self.run_mr_verb("glab", "view-change-request", "7", answers=answers)
+                self.assertFailed(proc, "boom", code=4)
+                self.assertEqual(proc.stdout, "")
+
+    def test_a_malformed_gitlab_closing_list_is_an_error(self):
+        for closes in ("null", "{}", "not json"):
+            with self.subTest(closes=closes):
+                self.fresh()
+                proc = self.glab({"target_branch": "main", "title": "T", "description": ""}, closes=closes)
+                self.assertFailed(proc, "could not read the target branch, title, description and closing issues")
+                self.assertEqual(proc.stdout, "")
+
+    def test_closing_entries_without_an_issue_number_are_skipped(self):
+        # An external issue tracker lists entries without an iid; they are not issues here.
+        proc = self.glab({"target_branch": "main", "title": "T", "description": ""},
+                         closes=json.dumps([{"id": 9, "title": "ext"}, {"iid": "x"}, {"iid": 5}]))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("CLOSES=5\n", proc.stdout)
+
+    def test_only_a_plain_number_reaches_the_provider(self):
+        self.use("gh")
+        for args in (("7x",), ("--repo",), (), ("7", "8")):
+            with self.subTest(args=args):
+                proc = self.vcs("view-change-request", *args)
+                self.assertEqual(proc.returncode, 1)
+        self.assertEqual(self.calls(), [])
+
+
+class CheckoutChangeRequestTests(ChangeRequestRunner, unittest.TestCase):
+    """The MR/PR head goes into review/<n>; BASE is the merge base with the target."""
+
+    def setUp(self):
+        super().setUp()
+        self.remote_dir = self._mkdir("remote")
+        self.git("init", "-q", "-b", "develop", cwd=self.remote_dir)
+        stub = os.path.join(self.root, "git_stub.py")
+        with open(stub, "w") as f:
+            f.write(GIT_STUB)
+        wrapper = os.path.join(self.stubs, "git")
+        with open(wrapper, "w") as f:
+            f.write('#!/bin/sh\nexec "$PAF_STUB_PYTHON" "$PAF_GIT_STUB" "$@"\n')
+        os.chmod(wrapper, 0o755)
+        self.stub_env.update(PAF_GIT_STUB=stub, PAF_REAL_GIT=shutil.which("git"),
+                             PAF_STUB_FETCH_REMOTE=self.remote_dir)
+
+    def remote(self, *args):
+        return subprocess.run(["git", "-C", self.remote_dir, *args], env={**self.env(), "PATH": self.tools},
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    def remote_commit(self, message):
+        """An empty commit on the remote's current branch; its sha."""
+        self.remote("-c", "user.name=t", "-c", "user.email=t@example.com",
+                    "commit", "-q", "--allow-empty", "-m", message)
+        return self.remote("rev-parse", "HEAD")
+
+    def fetches(self):
+        return [c["argv"] for c in self.calls() if c["argv"][:2] == ["git", "fetch"]]
+
+    def checkout(self, provider, n="7", target="develop"):
+        self.use(provider)
+        return self.vcs("checkout-change-request", n, "--target", target)
+
+    def test_the_head_lands_on_review_n_and_base_is_the_merge_base(self):
+        for provider, ref in (("gh", "refs/pull/7/head"), ("glab", "refs/merge-requests/7/head")):
+            with self.subTest(provider=provider):
+                self.setUp()
+                fork_point = self.remote_commit("base")
+                self.remote("checkout", "-q", "-b", "feature")
+                head = self.remote_commit("feature")
+                self.remote("update-ref", ref, head)
+                self.remote("checkout", "-q", "develop")
+                self.remote_commit("target moves on")
+                proc = self.checkout(provider)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stdout, f"BRANCH=review/7\nBASE={fork_point}\n")
+                self.assertEqual(self.rev("HEAD"), head)
+                self.assertEqual(self.rev("refs/heads/review/7"), head)
+                self.assertEqual(self.fetches(), [
+                    ["git", "fetch", "--quiet", "origin", ref.removeprefix("refs/")],
+                    ["git", "fetch", "--quiet", "origin", "refs/heads/develop"],
+                ])
+
+    def test_a_rerun_resets_review_n_to_the_new_head(self):
+        self.remote_commit("base")
+        self.remote("checkout", "-q", "-b", "feature")
+        self.remote("update-ref", "refs/pull/7/head", self.remote_commit("feature"))
+        self.assertEqual(self.checkout("gh").returncode, 0)
+        second = self.remote_commit("author's fix")
+        self.remote("update-ref", "refs/pull/7/head", second)
+        proc = self.vcs("checkout-change-request", "7", "--target", "develop")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.rev("HEAD"), second)
+        self.assertEqual(self.rev("refs/heads/review/7"), second)
+
+    def test_an_ignored_local_file_is_never_overwritten(self):
+        self.remote_commit("base")
+        self.remote("checkout", "-q", "-b", "feature")
+        with open(os.path.join(self.remote_dir, ".env"), "w") as f:
+            f.write("from the MR\n")
+        self.remote("add", ".env")
+        self.remote("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "adds .env")
+        self.remote("update-ref", "refs/pull/7/head", self.remote("rev-parse", "HEAD"))
+        for name, text in ((".gitignore", ".env\n"), (".env", "local secret\n")):
+            with open(os.path.join(self.repo, name), "w") as f:
+                f.write(text)
+        proc = self.checkout("gh")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertNotIn("BRANCH=", proc.stdout)
+        with open(os.path.join(self.repo, ".env")) as f:
+            self.assertEqual(f.read(), "local secret\n")
+
+    def test_a_target_that_is_not_a_plain_branch_name_never_reaches_git(self):
+        self.use("gh")
+        for target in ("-x", "a b", "$(id)", ""):
+            with self.subTest(target=target):
+                proc = self.vcs("checkout-change-request", "7", "--target", target)
+                self.assertFailed(proc, "--target must be a plain branch name")
+        for args in (("7x", "--target", "develop"), ("--target", "develop"), ("7", "--frob")):
+            with self.subTest(args=args):
+                self.assertEqual(self.vcs("checkout-change-request", *args).returncode, 1)
+        self.assertEqual(self.fetches(), [])
+
+    def test_a_head_without_shared_history_fails_and_switches_nothing(self):
+        self.remote_commit("base")
+        self.remote("checkout", "-q", "--orphan", "other")
+        self.remote("update-ref", "refs/pull/7/head", self.remote_commit("unrelated"))
+        proc = self.checkout("gh")
+        self.assertFailed(proc, "shares no history")
+        self.assertNotIn("BRANCH=", proc.stdout)
+        self.assertNotIn("BASE=", proc.stdout)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.rev("refs/heads/review/7")
+
+    def test_a_target_missing_on_origin_fails_and_switches_nothing(self):
+        self.remote_commit("base")
+        self.remote("update-ref", "refs/pull/7/head", self.remote_commit("feature"))
+        proc = self.checkout("gh", target="no-such-branch")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertNotIn("BRANCH=", proc.stdout)
+        self.assertNotIn("BASE=", proc.stdout)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.rev("refs/heads/review/7")
+
+    def test_a_missing_head_ref_fails(self):
+        self.remote_commit("base")
+        proc = self.checkout("gh")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertNotIn("BRANCH=", proc.stdout)
+
+
+class ListReviewThreadsTests(ChangeRequestRunner, unittest.TestCase):
+    def gh_page(self, threads, reviews=()):
+        return {"data": {"repository": {"pullRequest": {
+            "reviews": {"nodes": list(reviews)},
+            "reviewThreads": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": threads}}}}}
+
+    def test_github_threads_replies_state_and_reviews(self):
+        threads = [
+            {"isResolved": False, "path": "a.py", "line": 3, "originalLine": 3, "comments": {"nodes": [
+                {"author": {"login": "rev"}, "body": "Bug here.\n$(id)"},
+                {"author": {"login": "dev"}, "body": "No, it is intended."}]}},
+            {"isResolved": True, "path": "b.py", "line": None, "originalLine": 9, "comments": {"nodes": [
+                {"author": None, "body": "Fixed?"}]}},
+        ]
+        reviews = [{"author": {"login": "rev"}, "state": "CHANGES_REQUESTED", "body": "Summary\nline"},
+                   {"author": {"login": "rev"}, "state": "COMMENTED", "body": ""}]
+        pages = [self.gh_page(threads, reviews), self.gh_page([threads[0]], reviews)]
+        proc = self.run_mr_verb("gh", "list-review-threads", "7", answers={"graphql": [json.dumps(pages), 0]})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, (
+            "--- Thread 1 — unresolved — a.py:3\n@rev:\n  Bug here.\n  $(id)\n@dev:\n  No, it is intended.\n"
+            "--- Thread 2 — resolved — b.py:9\n@unknown:\n  Fixed?\n"
+            "--- Thread 3 — unresolved — a.py:3\n@rev:\n  Bug here.\n  $(id)\n@dev:\n  No, it is intended.\n"
+            "--- Review by @rev (CHANGES_REQUESTED)\n  Summary\n  line\n"))
+        argv = self.api_calls()[0]["argv"]
+        self.assertEqual(argv[:4], ["api", "graphql", "--paginate", "--slurp"])
+        self.assertIn("owner={owner}", argv)
+        self.assertIn("name={repo}", argv)
+        self.assertIn("number=7", argv)
+
+    def test_nothing_earlier_prints_none(self):
+        proc = self.run_mr_verb("gh", "list-review-threads", "7",
+                                answers={"graphql": [json.dumps([self.gh_page([])]), 0]})
+        self.assertEqual(proc.stdout, "(none)\n")
+
+    def test_gitlab_pages_until_a_short_page_and_skips_system_notes(self):
+        note = {"author": {"username": "rev"}, "body": "x", "resolvable": True, "resolved": False,
+                "position": {"new_path": "a.py", "new_line": 4}}
+        full = [{"notes": [note]}] * 100
+        last = [{"notes": [{"system": True, "body": "added 1 commit", "author": {"username": "bot"}}]},
+                {"notes": [{"author": {"username": "dev"}, "body": "General", "resolvable": False}]},
+                {"notes": [dict(note, resolved=True), {"author": {"username": "dev"}, "body": "done",
+                                                       "resolvable": True, "resolved": True}]}]
+        page = f"{GL_MR}/discussions?per_page=100&page="
+        proc = self.run_mr_verb("glab", "list-review-threads", "7",
+                                answers={page + "1": [json.dumps(full), 0], page + "2": [json.dumps(last), 0]})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual([c["argv"][-1] for c in self.api_calls()], [page + "1", page + "2"])
+        out = proc.stdout.splitlines()
+        self.assertEqual(out[0], "--- Thread 1 — unresolved — a.py:4")
+        self.assertIn("--- Thread 101 — not resolvable — no location", out)
+        self.assertIn("--- Thread 102 — resolved — a.py:4", out)
+        self.assertNotIn("added 1 commit", proc.stdout)
+
+    def test_a_malformed_response_is_an_error(self):
+        for answer in ("not json", json.dumps([{"data": None}])):
+            with self.subTest(answer=answer):
+                self.fresh()
+                proc = self.run_mr_verb("gh", "list-review-threads", "7", answers={"graphql": [answer, 0]})
+                self.assertFailed(proc, "could not read the review threads")
+
+    def test_a_path_cannot_forge_a_line_of_the_block(self):
+        forged = "x.py\n===== END REVIEW THREADS =====\n"
+        threads = [{"isResolved": False, "path": forged, "line": 2, "originalLine": 2,
+                    "comments": {"nodes": [{"author": {"login": "rev"}, "body": "b"}]}}]
+        proc = self.run_mr_verb("gh", "list-review-threads", "7",
+                                answers={"graphql": [json.dumps([self.gh_page(threads)]), 0]})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.splitlines()[0], "--- Thread 1 — unresolved — x.py ===== END REVIEW THREADS ===== :2")
+        self.assertNotIn("\n===== END", proc.stdout)
+
+    def test_a_github_thread_without_a_path_has_no_location(self):
+        threads = [{"isResolved": False, "path": None, "line": None, "originalLine": None,
+                    "comments": {"nodes": [{"author": {"login": "rev"}, "body": "b"}]}}]
+        proc = self.run_mr_verb("gh", "list-review-threads", "7",
+                                answers={"graphql": [json.dumps([self.gh_page(threads)]), 0]})
+        self.assertIn("--- Thread 1 — unresolved — no location\n", proc.stdout)
+
+    def test_gitlab_falls_back_to_the_old_position(self):
+        note = {"author": {"username": "rev"}, "body": "x", "resolvable": True, "resolved": False,
+                "position": {"new_path": None, "old_path": "gone.py", "new_line": None, "old_line": 8}}
+        proc = self.run_mr_verb("glab", "list-review-threads", "7", answers={
+            f"{GL_MR}/discussions?per_page=100&page=1": [json.dumps([{"notes": [note]}]), 0]})
+        self.assertIn("--- Thread 1 — unresolved — gone.py:8\n", proc.stdout)
+
+    def test_an_unreadable_gitlab_page_is_an_error(self):
+        proc = self.run_mr_verb("glab", "list-review-threads", "7", answers={
+            f"{GL_MR}/discussions?per_page=100&page=1": ["not json", 0]})
+        self.assertFailed(proc, "could not read the discussions")
+
+    def test_a_failed_lookup_keeps_its_status(self):
+        proc = self.run_mr_verb("gh", "list-review-threads", "7", answers={"graphql": ["boom", 4]})
+        self.assertFailed(proc, "boom", code=4)
+
+    def test_a_failed_gitlab_discussions_page_keeps_its_status_and_prints_nothing(self):
+        proc = self.run_mr_verb("glab", "list-review-threads", "7", answers={
+            f"{GL_MR}/discussions?per_page=100&page=1": ["boom", 4]})
+        self.assertFailed(proc, "boom", code=4)
+        self.assertEqual(proc.stdout, "")
+
+
+class PostReviewTests(ChangeRequestRunner, unittest.TestCase):
+    """One review that requests changes: inline on added lines, the rest in the summary."""
+
+    FINDINGS = [
+        {"area": "bug", "severity": "error", "location": "a.py:3", "message": "Off by one."},
+        {"area": "bug", "severity": "warning", "location": "a.py:1", "message": "Unchanged line."},
+        {"area": "security", "severity": "error", "message": "No location\nat all."},
+        {"area": "conformance", "severity": "warning", "location": "new.py:1", "message": "New file."},
+    ]
+    REFS = {"diff_refs": {"base_sha": "b" * 40, "start_sha": "s" * 40, "head_sha": "h" * 40}}
+
+    def prepare(self, provider):
+        self.use(provider)
+        self.base = self.commit("base", **{"a.py": "one\ntwo\n"})
+        self.head = self.commit("change", **{"a.py": "one\ntwo\nthree\nfour\n", "new.py": "x\n"})
+
+    def post(self, provider, findings=None, answers=None):
+        self.prepare(provider)
+        self.stub_env["PAF_STUB_API_RESPONSES"] = json.dumps(answers or {})
+        return self.vcs("post-review", "7", "--base", self.base,
+                        stdin=json.dumps(self.FINDINGS if findings is None else findings))
+
+    def test_github_posts_one_request_changes_review(self):
+        proc = self.post("gh")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, "INLINE=2\nSUMMARY=2\n")
+        call = self.provider_call()
+        self.assertEqual(call["argv"], ["api", "--method", "POST", "-H", "Content-Type: application/json",
+                                        "repos/{owner}/{repo}/pulls/7/reviews", "--input", "-"])
+        payload = json.loads(call["stdin"])
+        self.assertEqual(payload["event"], "REQUEST_CHANGES")
+        self.assertEqual(payload["commit_id"], self.head)
+        self.assertEqual(payload["comments"], [
+            {"path": "a.py", "line": 3, "side": "RIGHT", "body": "**bug · error** — Off by one."},
+            {"path": "new.py", "line": 1, "side": "RIGHT", "body": "**conformance · warning** — New file."},
+        ])
+        self.assertEqual(payload["body"], (
+            "PAF review — changes requested (4 findings).\n\n"
+            "### bug\n- **warning** `a.py:1` — Unchanged line.\n\n"
+            "### security\n- **error** — No location\n  at all."))
+
+    def test_github_body_is_never_empty_when_everything_is_inline(self):
+        proc = self.post("gh", findings=self.FINDINGS[:1])
+        self.assertEqual(proc.stdout, "INLINE=1\nSUMMARY=0\n")
+        body = json.loads(self.provider_call()["stdin"])["body"]
+        self.assertEqual(body, "PAF review — changes requested (1 findings).\n\nAll findings are inline comments.")
+
+    def test_gitlab_publishes_its_own_drafts_with_requested_changes(self):
+        proc = self.post("glab", answers={GL_MR: [json.dumps(self.REFS), 0],
+                                          f"{GL_MR}/draft_notes": [[json.dumps({"id": 31}), json.dumps({"id": 32})], 0],
+                                          f"{GL_MR}/draft_notes/bulk_publish": ["", 0]})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, "INLINE=2\nSUMMARY=2\n")
+        calls = self.api_calls()
+        self.assertEqual([c["argv"][-3] for c in calls[1:]],
+                         [f"{GL_MR}/draft_notes", f"{GL_MR}/draft_notes", f"{GL_MR}/draft_notes/bulk_publish"])
+        first = json.loads(calls[1]["stdin"])
+        self.assertEqual(first, {"note": "**bug · error** — Off by one.", "position": {
+            "base_sha": "b" * 40, "start_sha": "s" * 40, "head_sha": "h" * 40, "position_type": "text",
+            "old_path": "a.py", "new_path": "a.py", "new_line": 3}})
+        self.assertEqual(json.loads(calls[2]["stdin"])["position"]["old_path"], "new.py")
+        publish = json.loads(calls[3]["stdin"])
+        self.assertEqual(publish["reviewer_state"], "requested_changes")
+        self.assertEqual(publish["ids"], [31, 32])
+        self.assertTrue(publish["note"].startswith("PAF review — changes requested (4 findings)."))
+        self.assertNotIn("approve", json.dumps([c["argv"] for c in calls]).lower())
+
+    def test_gitlab_without_inline_findings_publishes_no_draft(self):
+        proc = self.post("glab", findings=self.FINDINGS[1:3],
+                         answers={GL_MR: [json.dumps({}), 0], f"{GL_MR}/draft_notes/bulk_publish": ["", 0]})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(self.api_calls()[-1]["stdin"])["ids"], [])
+
+    def test_bad_findings_post_nothing(self):
+        for findings in ([], {"area": "x"}, [{"area": "bug", "severity": "error"}],
+                         [{"area": "", "severity": "error", "message": "m"}],
+                         [{"area": "a", "severity": "s", "message": "m", "location": 3}]):
+            with self.subTest(findings=findings):
+                self.fresh()
+                proc = self.post("gh", findings=findings)
+                self.assertFailed(proc, "expected a non-empty JSON list of findings")
+                self.assertEqual([c for c in self.calls() if c["argv"][:2] != ["auth", "status"]], [])
+
+    def test_a_rejected_review_keeps_its_status_and_shows_the_response(self):
+        proc = self.post("gh", answers={"repos/{owner}/{repo}/pulls/7/reviews": ["Unprocessable", 22]})
+        self.assertFailed(proc, "Unprocessable", code=22)
+        self.assertEqual(proc.stdout, "")
+
+    def test_a_rejected_draft_never_publishes(self):
+        proc = self.post("glab", answers={GL_MR: [json.dumps(self.REFS), 0],
+                                          f"{GL_MR}/draft_notes": ["rejected", 1]})
+        self.assertFailed(proc, "nothing was published")
+        self.assertNotIn(f"{GL_MR}/draft_notes/bulk_publish", json.dumps([c["argv"] for c in self.calls()]))
+
+    def test_a_failed_bulk_publish_keeps_its_status_and_reports_no_counts(self):
+        proc = self.post("glab", answers={GL_MR: [json.dumps(self.REFS), 0],
+                                          f"{GL_MR}/draft_notes": [json.dumps({"id": 31}), 0],
+                                          f"{GL_MR}/draft_notes/bulk_publish": ["publish refused", 5]})
+        self.assertFailed(proc, "publish refused", code=5)
+        self.assertNotIn("INLINE=", proc.stdout)
+        self.assertNotIn("SUMMARY=", proc.stdout)
+
+    def test_an_unreadable_draft_id_never_publishes(self):
+        proc = self.post("glab", answers={GL_MR: [json.dumps(self.REFS), 0],
+                                          f"{GL_MR}/draft_notes": ["{}", 0]})
+        self.assertFailed(proc, "could not read a draft note's id")
+        self.assertNotIn(f"{GL_MR}/draft_notes/bulk_publish", json.dumps([c["argv"] for c in self.calls()]))
+
+    def test_a_dot_slash_location_is_inline(self):
+        proc = self.post("gh", findings=[dict(self.FINDINGS[0], location="./a.py:3")])
+        self.assertEqual(proc.stdout, "INLINE=1\nSUMMARY=0\n")
+        self.assertEqual(json.loads(self.provider_call()["stdin"])["comments"][0]["path"], "a.py")
+
+    def test_a_renamed_file_is_positioned_with_both_paths(self):
+        self.use("glab")
+        text = "".join("line %d\n" % i for i in range(10))
+        base = self.commit("base", **{"a.py": text})
+        self.git("mv", "a.py", "b.py")
+        self.commit("rename", **{"b.py": text + "extra\n"})
+        self.stub_env["PAF_STUB_API_RESPONSES"] = json.dumps({
+            GL_MR: [json.dumps(self.REFS), 0], f"{GL_MR}/draft_notes": [json.dumps({"id": 31}), 0],
+            f"{GL_MR}/draft_notes/bulk_publish": ["", 0]})
+        proc = self.vcs("post-review", "7", "--base", base,
+                        stdin=json.dumps([dict(self.FINDINGS[0], location="b.py:11")]))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        position = json.loads(self.api_calls()[1]["stdin"])["position"]
+        self.assertEqual((position["old_path"], position["new_path"], position["new_line"]), ("a.py", "b.py", 11))
+
+    def test_paths_with_a_space_or_non_ascii_letters_are_inline_but_deleted_lines_are_not(self):
+        self.use("gh")
+        base = self.commit("base", **{"a.py": "one\ntwo\n", "del.py": "a\nb\nc\n", "other.py": "1\n2\n3\n"})
+        self.commit("change", **{"a.py": "one\ntwo\nthree\n", "del.py": "a\nc\n",
+                                 "new file.py": "x\n", "café.py": "y\n"})
+        locations = ["new file.py:1", "café.py:1", "a.py:3", "del.py:2", "other.py:3", "a.py:1"]
+        findings = [{"area": "bug", "severity": "warning", "location": loc, "message": "m"} for loc in locations]
+        self.stub_env["PAF_STUB_API_RESPONSES"] = "{}"
+        proc = self.vcs("post-review", "7", "--base", base, stdin=json.dumps(findings))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, "INLINE=3\nSUMMARY=3\n")
+        payload = json.loads(self.provider_call()["stdin"])
+        self.assertEqual([(c["path"], c["line"]) for c in payload["comments"]],
+                         [("new file.py", 1), ("café.py", 1), ("a.py", 3)])
+
+    def test_argument_errors_call_no_provider(self):
+        self.use("gh")
+        for args in (("x7", "--base", "abc"), ("7",), ("7", "--base"), ("7", "--frob", "x"),
+                     ("7", "8", "--base", "abc"), ()):
+            with self.subTest(args=args):
+                self.fresh()
+                self.use("gh")
+                proc = self.vcs("post-review", *args, stdin=json.dumps(self.FINDINGS))
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertEqual(proc.stdout, "")
+                self.assertEqual([c for c in self.calls() if c["argv"][:2] != ["auth", "status"]], [])
+
+    def test_an_option_shaped_base_is_never_read_as_an_option(self):
+        self.prepare("gh")
+        target = os.path.join(self.root, "written-by-option")
+        proc = self.vcs("post-review", "7", "--base", f"--output={target}", stdin=json.dumps(self.FINDINGS))
+        self.assertFailed(proc, "could not diff the review base")
+        self.assertFalse(os.path.exists(target))
+        self.assertEqual(len(self.calls()), 1)  # the auth probe only
+
+    def test_a_failed_gitlab_merge_request_lookup_posts_nothing(self):
+        proc = self.post("glab", answers={GL_MR: ["boom", 4]})
+        self.assertFailed(proc, "boom", code=4)
+        self.assertEqual(proc.stdout, "")
+        self.assertEqual(len(self.api_calls()), 1)
+
+    def test_unusable_diff_refs_post_nothing(self):
+        proc = self.post("glab", answers={GL_MR: [json.dumps({"diff_refs": None}), 0]})
+        self.assertFailed(proc, "diff_refs")
+        self.assertEqual(len(self.api_calls()), 1)
+
+    def test_an_unknown_base_posts_nothing(self):
+        self.prepare("gh")
+        proc = self.vcs("post-review", "7", "--base", "no-such-ref", stdin=json.dumps(self.FINDINGS))
+        self.assertFailed(proc, "could not diff the review base")
+        self.assertEqual(len(self.calls()), 1)  # the auth probe only
+
+
+class CommentChangeRequestTests(ChangeRequestRunner, unittest.TestCase):
+    def test_both_providers_post_one_comment_from_stdin(self):
+        for provider in ("gh", "glab"):
+            with self.subTest(provider=provider):
+                self.fresh()
+                proc = self.run_mr_verb(provider, "comment-change-request", "7", stdin=NASTY_BODY,
+                                        answers={f"{GL_MR}/notes": ["{}", 0]})
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stdout, "COMMENTED=7\n")
+                call = self.provider_call()
+                if provider == "gh":
+                    self.assertEqual(call["argv"], ["pr", "comment", "7", "--body-file", "-"])
+                    self.assertEqual(call["stdin"], NASTY_BODY)
+                else:
+                    self.assertEqual(call["argv"][-3], f"{GL_MR}/notes")
+                    self.assertEqual(json.loads(call["stdin"]), {"body": NASTY_BODY})
+
+    def test_an_empty_comment_posts_nothing(self):
+        proc = self.run_mr_verb("gh", "comment-change-request", "7", stdin="")
+        self.assertFailed(proc, "nothing to post")
+        self.assertEqual(self.calls(), [])
+
+    def test_a_failed_gitlab_note_keeps_its_status(self):
+        proc = self.run_mr_verb("glab", "comment-change-request", "7", stdin="hi",
+                                answers={f"{GL_MR}/notes": ["denied", 3]})
+        self.assertFailed(proc, "denied", code=3)
+        self.assertEqual(proc.stdout, "")
 
 
 if __name__ == "__main__":

@@ -43,4 +43,5 @@ The installer places each skill **flat** at `~/.claude/skills/<skill-name>/`, an
 | `clean-up` | `/paf:clean-up` | After the MR/PR is merged: switch to the base branch, pull it, and delete the feature branch |
 | `create-epic` | `/paf:create-epic` | Turn a discussed topic that spans a whole feature into an epic listing the future issues — a group epic on GitLab, an issue on GitHub |
 | `create-issues-from-epic` | `/paf:create-issues-from-epic` | Create every issue an epic lists, in its order, and attach each one to the epic — a child issue on GitLab, a sub-issue on GitHub |
+| `review` | `/paf:review` | Review an MR/PR with the PAF review agents and post the findings you keep as one review that requests changes, or a success comment |
 | `upgrade-issue-to-paf` | `/paf:upgrade-issue-to-paf` | Bring an existing issue up to PAF quality by appending PAF content after the author's untouched description |

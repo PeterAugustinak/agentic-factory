@@ -169,7 +169,7 @@ A record contains no step-by-step flow, no output format, and no command line.
 
 **Headless agent runs in `implement-issue`**
 
-- **Decision:** `implement-issue` starts `issue-validator`, `implementation-verifier`, the five reviewers and `quality-assurer` as headless `claude -p --agent <name>` runs. All agents of one step start from one Bash call, through `skills/paf-shared/paf-headless.py`. The agents, their prompts and inputs, the output contract and its parsing stay the same. `full-stack-dev` stays on the Agent tool. Each run that is stopped, fails, or hits a permission denial is re-run once through the Agent tool; a run that exits non-zero names its error text in the fallback reason. A missing or signed-out `claude`, or one whose sign-in cannot be checked, stops the run at step 1: there is no whole-run fallback. `create-issue` and `check-out` keep the Agent tool. As implemented: the "Starting agents" section of `skills/paf-implement-issue/SKILL.md` and the helper.
+- **Decision:** `implement-issue` starts `issue-validator`, `implementation-verifier`, the five reviewers and `quality-assurer` as headless `claude -p --agent <name>` runs. All agents of one step start from one Bash call, through `skills/paf-shared/paf-headless.py`. The agents, their prompts and inputs, the output contract and its parsing stay the same. `full-stack-dev` stays on the Agent tool. Each run that is stopped, fails, or hits a permission denial is re-run once through the Agent tool; a run that exits non-zero names its error text in the fallback reason. A missing or signed-out `claude`, or one whose sign-in cannot be checked, stops the run at step 1: there is no whole-run fallback. `review` starts its reviewers and `quality-assurer` the same way. `create-issue` and `check-out` keep the Agent tool. As implemented: the "Starting agents" section of `skills/paf-implement-issue/SKILL.md` and `skills/paf-review/SKILL.md`, and the helper.
 - **Why:**
   - A background subagent's result reaches the main thread as a notification in a later turn(2), and every turn re-sends the whole context. In the measured #151 run (EUR 3.41, of which the main thread was EUR 2.91, with 40 main-thread turns and 84k–194k tokens of context), 9 turns did nothing but react to an agent finishing, at about EUR 0.42. Headless runs started from one Bash call come back as one tool result, in the turn that started them. Measured, two reviewers ran in parallel in about 22 s at about the same cost as Agent-tool subagents.
   - `full-stack-dev` edits files, so a stopped or failed headless run would leave half-applied edits for its fallback re-run.
@@ -321,6 +321,10 @@ Implemented — see [`docs/skills/create-epic.md`](skills/create-epic.md) for th
 
 Implemented — see [`docs/skills/create-issues-from-epic.md`](skills/create-issues-from-epic.md) for the current orchestration diagram and explanation. It is a helper skill, not part of the feature pipeline.
 
+#### `review`
+
+Implemented — see [`docs/skills/review.md`](skills/review.md) for the current orchestration diagram and explanation. It is a helper skill, not part of the feature pipeline.
+
 ---
 
 ## 3. Tool access scope per agent
@@ -467,13 +471,13 @@ Implemented — see [`docs/skills/create-issues-from-epic.md`](skills/create-iss
 
 **In the prompt, read from the project, or — for the code reviewers and the convention suggester — an input file**
 
-- **Decision:** A skill passes every agent input as text in the invocation prompt, or names files inside the project root that the agent `Read`s itself. The code reviewers (`implement-issue`'s deep review, `check-out`'s safety net) instead get one shared review input file, and `check-out`'s convention suggester gets an input file of its own. Each skill step that invokes an agent states exactly what it passes.
+- **Decision:** A skill passes every agent input as text in the invocation prompt, or names files inside the project root that the agent `Read`s itself. The code reviewers (`implement-issue`'s deep review, `check-out`'s safety net, `review`'s reviewers) instead get one shared review input file, and `check-out`'s convention suggester gets an input file of its own. Each skill step that invokes an agent states exactly what it passes.
 - **Why:** A skill that leaves the input open lets the model improvise — and an improvised input breaks the run.
 - **Source:** PAF design choice; no external source.
 
 **Never through any other file outside the project**
 
-- **Decision:** A skill never writes an agent input to a scratchpad, `/tmp`, or any other path outside the project root for the agent to read. The two exceptions are the **review input file**, written by the shared helper `skills/paf-shared/paf-review-input.py`, and the **convention suggester's input file**, written by `skills/paf-shared/paf-snapshot.py` as a separate file in the same folder. Both are user-scoped and written through `Bash`, not through the `Write` tool. A review input helper failure stops the run; a convention input failure only skips the suggestions (§5, Convention suggestions). As implemented: the helpers and the review steps of `skills/paf-implement-issue/SKILL.md` and `skills/paf-check-out/SKILL.md`.
+- **Decision:** A skill never writes an agent input to a scratchpad, `/tmp`, or any other path outside the project root for the agent to read. The two exceptions are the **review input file**, written by the shared helper `skills/paf-shared/paf-review-input.py`, and the **convention suggester's input file**, written by `skills/paf-shared/paf-snapshot.py` as a separate file in the same folder. Both are user-scoped and written through `Bash`, not through the `Write` tool. A review input helper failure stops the run; a convention input failure only skips the suggestions (§5, Convention suggestions). As implemented: the helpers and the review steps of `skills/paf-implement-issue/SKILL.md`, `skills/paf-check-out/SKILL.md` and `skills/paf-review/SKILL.md`.
 - **Why:** The hook forces a permission prompt on every agent read outside the project root (§3), which stops an otherwise autonomous run. The review input file means the main thread never retypes the input and every reviewer of a run reads the same bytes. It is user-scoped because PAF leaves no trace in the project (§5) — no `.paf/` directory, no ignore or exclude entry — and the hook allows an agent `Read` of exactly that folder (§3). `Write` is avoided because its writes to the protected `.claude` path are never auto-approved. The suggester's file is its own so that neither helper overwrites or clears the other's input.
 - **Source:** (15); #120; #130.
 
@@ -846,6 +850,58 @@ Implemented — see [`docs/skills/create-issues-from-epic.md`](skills/create-iss
 - **Source:** #176; (48) Epics API; (49) Namespaces API; (50) REST pagination; (51) `glab api` source; (52) `glab work-items create`; (53) epic work items migration guide.
 - **Accepted risk:** (a) The Epics REST API is deprecated since GitLab 17.0 and planned for removal in API v5; GitLab recommends the Work Items API from 18.1, so this must move there before v5. (b) A 403 on the epics list for another reason would read as "not available"; the Namespaces call before it fails first on a token without API access, which narrows this. (c) Verified against the documentation and the `glab` 1.97.0 source, not against a live group: no authenticated `glab` was available.
 
+### Reviewing an existing MR/PR (`review`)
+
+**A helper skill reviews someone else's MR/PR**
+
+- **Decision:** `review` is a helper skill that takes an MR/PR number and an optional issue number, reviews the MR/PR with the five code reviewers — plus `quality-assurer` when an issue is known — and posts the findings the developer keeps. It checks the MR/PR head out in the developer's current checkout, into the local branch `review/<n>`, fetched from `pull/<n>/head` (GitHub) or `merge-requests/<n>/head` (GitLab) and reset to the fetched head when the branch already exists, and leaves it checked out. It stops before changing anything when the working tree is not clean. It touches no other skill or agent; `paf-vcs` and `paf-review-input.py` gain verbs and a flag that leave every existing call unchanged. As implemented: `skills/paf-review/SKILL.md`, the MR/PR verbs of `skills/paf-shared/paf-vcs`, and `--change-request` in `skills/paf-shared/paf-review-input.py`.
+- **Why:** A developer reviewing a foreign change had no PAF support, though PAF already has the reviewers. Checking out in the current checkout lets the developer test the change in their usual environment. Both head refs cover MR/PRs from forks. Resetting `review/<n>` makes a re-run after the author's fixes review the new head, and a clean tree, with a switch that never overwrites an ignored file, means the switch can lose nothing.
+- **Source:** #197; (63) GitHub, checking out pull requests locally; (64) GitLab, check out a merge request locally, forks included; (65) git-switch `-C`.
+
+**The linked issue: argument, closing references, closing keywords**
+
+- **Decision:** An explicit issue argument is used. Otherwise the issues the MR/PR closes are read from the platform — GitHub `closingIssuesReferences`, GitLab `closes_issues` — and, when that list is empty, from the closing keywords (`close`, `fix`, `resolve` and their forms, followed by `#<n>`) in the MR/PR description. Exactly one issue is used; none or several means a review without a fulfilment check.
+- **Why:** GitHub links an issue through a closing keyword only when the pull request targets the default branch, so a PR into `develop` reports no closing reference even when its description says `Closes #n`. A bare `#n` mention is not a closing claim, so it is not read. Several candidates cannot be told apart without guessing.
+- **Source:** (66) GitHub, linking a pull request to an issue; (67) GitLab MR API.
+
+**The review base is the merge base with the target**
+
+- **Decision:** The review diffs the MR/PR head against the merge base of the head and the MR/PR's target branch as the platform reports it, not against the target's tip and not against the project's base branch.
+- **Why:** `paf-review-input.py` diffs against the commit it is given. Against the target's tip, every change merged into the target since the MR/PR branched off would read as a reversed edit of the MR/PR. The merge base gives exactly the MR/PR's own changes — what GitHub's pull request diff shows — and the same lines the inline comments are placed on.
+- **Source:** (68) git-merge-base.
+
+**Earlier review threads in the review input**
+
+- **Decision:** The review input file of a `review` run carries a fourth block: the MR/PR's earlier review threads, with their comments, replies and resolved state, written by `paf-review-input.py` from `paf-vcs list-review-threads` output, never retyped by the model. Its fixed text tells the reviewer not to repeat a finding an open thread already raises and not to re-raise one the author answered unless the answer is wrong. The developer re-runs the review only after the author has resolved every thread, so the gate lists only new findings and never gates on an unresolved earlier thread.
+- **Why:** A re-run after the author's fixes otherwise repeats the earlier round's findings, including those the author argued convincingly against. On GitHub the resolved state is only in GraphQL (`PullRequestReviewThread.isResolved`); GitLab has it per note in its Discussions API.
+- **Source:** #197; (69) GitHub GraphQL `PullRequestReviewThread`; (70) GitLab Discussions API; §4 (Input delivery).
+
+**Clean means nothing kept**
+
+- **Decision:** The MR/PR is clean only when the developer keeps no finding at the gate. Any kept finding, an `error` or a `warning`, makes it not clean.
+- **Why:** This deliberately differs from the severity semantics (§4), where a `warning` does not block: what the developer keeps is what they ask the author to change, and a change request with nothing to change, or an approval with open requests, would contradict itself.
+- **Source:** #197.
+
+**One review that requests changes, never an approval**
+
+- **Decision:** Kept findings are posted as one review that requests changes: on GitHub one `POST …/pulls/<n>/reviews` with event `REQUEST_CHANGES`; on GitLab one draft note per inline comment, published together by `draft_notes/bulk_publish` with `reviewer_state: requested_changes` and the summary as its note, the `ids` naming only the drafts this run created. A finding on a line the MR/PR adds is an inline comment on that file and line; every other finding goes into the summary, grouped by area. Nothing kept posts one plain comment. PAF never posts a formal approval: the developer approves by hand.
+- **Why:** One batched review notifies the author once and carries a single review state. GitHub requires a review body with `REQUEST_CHANGES`, so the summary is never empty. GitLab's bulk publish sets the review state without recording an approval and falls back to `reviewed` when the user cannot request changes; naming the `ids` keeps the developer's own pending drafts unpublished. Only added lines are commentable on both platforms with the new-side line alone — an unchanged line needs its old-side line too on GitLab — so any other location goes into the summary rather than risking a rejected review.
+- **Source:** #197; (71) GitHub REST, create a review; (72) GitLab Draft Notes API; (73) GitLab Notes API.
+- **Accepted risk:** (a) A GitLab draft note rejected partway leaves the drafts created before it unpublished — visible only to the developer, who deletes them; the error says so. (b) Whether GitHub accepts a change request from the pull request's own author is not documented; a refusal stops the run with the platform's error and posts nothing.
+
+**The checked-out MR/PR code is untrusted**
+
+- **Decision:** `review` runs its reviewers as headless `claude -p --agent <name>` runs inside the checkout of the MR/PR head, without restricting which settings sources they load.
+- **Why:** The reviewers need the project's `CLAUDE.md` — `conformance-reviewer` checks the change against it — and Claude Code reads that, the project settings and the project agents from the working directory. Restricting the sources to the user's would drop the project instructions from the review, and whether the project agents are then still ignored is not documented for the CLI; no restriction is built on an unverified flag behaviour.
+- **Source:** #197; Claude Code documentation, settings and sub-agents (code.claude.com/docs).
+- **Accepted risk:** An MR/PR can carry `.claude/settings.json` hooks or `.claude/agents/*.md` that take effect once `review/<n>` is checked out — in the reviewers' headless runs, in an Agent-tool re-run, and in the developer's own running session. Claude Code watches the settings files and the agent folders and applies an edit to the running session, and a project agent outranks a user-level one of the same name (Claude Code documentation, settings and sub-agents). Restricting only the reviewer runs therefore cannot close it: the exposure follows from checking out in the developer's current checkout (the decision above), so it is accepted. The developer chose to review that MR/PR and runs the skill on code they decided to look at; `docs/skills/review.md` warns that `review/<n>` holds untrusted code.
+
+**Cost reported, no ledger entry**
+
+- **Decision:** A `review` run reports its cost, last, on a stop too, but writes no ledger entry: it marks and records with neither an issue number nor a branch, like `create-epic`. As implemented: steps 1 and 8 of `skills/paf-review/SKILL.md`.
+- **Why:** It invokes agents, so it is not exempt (Cost reporting, below). The MR/PR it reviews is not a feature of this developer's pipeline, so no `/paf:check-out` would ever total or clear a ledger for it.
+- **Source:** #197.
+
 ### Malformed-contract escalation
 
 **Defensive parsing**
@@ -1094,3 +1150,14 @@ Decisions are grounded in the official Claude Code documentation or an establish
 60. CommonMark Spec 0.31.2 — §6.6 Hard line breaks (a backslash at the end of a line is a hard break; so are two or more trailing spaces) and §6.7 Soft line breaks (any other line ending inside a paragraph is a soft break, rendered as a space or line ending). https://spec.commonmark.org/0.31.2/#hard-line-breaks
 61. GitHub Docs — Autolinked references and URLs (`#26` in an issue or pull request links to the issue or pull request with that number). https://docs.github.com/en/get-started/writing-on-github/working-with-advanced-formatting/autolinked-references-and-urls
 62. GitLab Flavored Markdown — GitLab-specific references (`#123` references an issue). https://docs.gitlab.com/user/markdown/#gitlab-specific-references
+63. GitHub Docs — Checking out pull requests locally (`git fetch origin pull/ID/head:BRANCH_NAME`; the `refs/pull/` namespace is read-only). https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/reviewing-changes-in-pull-requests/checking-out-pull-requests-locally
+64. GitLab — Merge request troubleshooting, check out merge requests locally (`refs/merge-requests/:iid/head`; works even when the source project is a fork, private forks included). https://docs.gitlab.com/user/project/merge_requests/merge_request_troubleshooting/
+65. git-switch — `-C <new-branch>` (creates the branch, or resets it to the start point when it already exists). https://git-scm.com/docs/git-switch
+66. GitHub Docs — Linking a pull request to an issue (closing keywords link only when the pull request targets the default branch). https://docs.github.com/en/issues/tracking-your-work-with-issues/using-issues/linking-a-pull-request-to-an-issue
+67. GitLab REST API — Merge requests: get a single MR (`target_branch`, `description`, `diff_refs` with `base_sha`, `start_sha`, `head_sha`), `GET /projects/:id/merge_requests/:merge_request_iid/closes_issues`. https://docs.gitlab.com/api/merge_requests/
+68. git-merge-base — finds the best common ancestor of two commits. https://git-scm.com/docs/git-merge-base
+69. GitHub GraphQL API — `PullRequestReviewThread` (`isResolved`, `path`, `line`, `originalLine`, `comments`) and `PullRequest.reviewThreads`. https://docs.github.com/en/graphql/reference/objects#pullrequestreviewthread
+70. GitLab REST API — Discussions, merge request discussions (`GET /projects/:id/merge_requests/:merge_request_iid/discussions`; per note `resolvable`, `resolved`, `system`, `position`). https://docs.gitlab.com/api/discussions/
+71. GitHub REST API — Pull request reviews, create a review (`event`: `APPROVE`, `REQUEST_CHANGES`, `COMMENT`; `body` required for `REQUEST_CHANGES` and `COMMENT`; `comments[]` with `path`, `line`, `side`, `body`). https://docs.github.com/en/rest/pulls/reviews#create-a-review-for-a-pull-request
+72. GitLab REST API — Draft notes (`POST …/draft_notes` with `note` and `position`; `POST …/draft_notes/bulk_publish` with `ids`, `note` and `reviewer_state` `requested_changes` or `reviewed`, which records no formal approval and falls back to `reviewed` when the user cannot request changes). https://docs.gitlab.com/api/draft_notes/
+73. GitLab REST API — Notes, create a merge request note (`POST /projects/:id/merge_requests/:merge_request_iid/notes`, `body`). https://docs.gitlab.com/api/notes/
