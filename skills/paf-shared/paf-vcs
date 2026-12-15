@@ -32,6 +32,11 @@
 #   paf-vcs create-epic --title <t>                            (body on stdin)
 #   paf-vcs view-epic <epic>
 #   paf-vcs add-to-epic <epic> <issue>
+#   paf-vcs view-change-request <n>
+#   paf-vcs checkout-change-request <n> --target <branch>
+#   paf-vcs list-review-threads <n>
+#   paf-vcs post-review <n> --base <commit>                    (findings JSON on stdin)
+#   paf-vcs comment-change-request <n>                         (message on stdin)
 #
 # `create-issue`, `create-change-request` and `create-epic` print
 # machine-parseable `NUMBER=<n>` / `URL=<url>` lines, a `---` separator, then
@@ -56,6 +61,25 @@
 # provider's JSON, and writes back that description byte for byte, a blank
 # line, then the appendix — neither CLI can append, so the whole description is
 # replaced, and the caller never retypes the original text.
+#
+# The MR/PR verbs serve the review of an existing MR/PR; each takes a plain number.
+# `view-change-request` prints `TARGET=<target branch>` (a plain branch name, or an
+# error), `CLOSES=<issue numbers, space-separated>` — the platform's closing issues,
+# or, when it lists none, the issues the description closes with a closing keyword —
+# a `---` separator, a `title:<TAB><title>` line, a `--` line, then the description.
+# `checkout-change-request` fetches the MR/PR head (`pull/<n>/head` or
+# `merge-requests/<n>/head`, forks included) into the local branch `review/<n>`,
+# reset when it exists, switches to it, and prints `BRANCH=review/<n>` and
+# `BASE=<the merge base of the head and origin's target branch>`.
+# `list-review-threads` prints the earlier review threads as plain text, or
+# `(none)`. `post-review` posts the kept findings (a JSON list of
+# {area, severity, message, location} on stdin) as ONE review that requests
+# changes — never an approval: a finding on a line the diff from `--base` to HEAD
+# adds becomes an inline comment, every other one goes into the summary, grouped
+# by area — and prints `INLINE=<n>` and `SUMMARY=<n>`. On GitLab the inline
+# comments are draft notes published with `reviewer_state: requested_changes`;
+# only the drafts this run created are published. `comment-change-request` posts
+# one comment on the MR/PR and prints `COMMENTED=<n>`.
 
 set -euo pipefail
 
@@ -659,7 +683,412 @@ cmd_add_to_epic() {
   printf 'ATTACHED=%s\n' "$issue"
 }
 
-VERBS="provider, auth-status, create-issue, view-issue, comment-issue, edit-issue, list-labels, create-change-request, check-epic, create-epic, view-epic, add-to-epic"
+# --- Reviewing an existing MR/PR -------------------------------------------
+
+# A plain branch name: no spaces, quotes, `$`, backticks or leading `-`, so it is
+# safe to quote and pass to git.
+PLAIN_BRANCH_RE='^[A-Za-z0-9._/][A-Za-z0-9._/-]*$'
+
+# Reads {"mr": <MR/PR JSON>, "closes": <closes_issues list or null>} on stdin and
+# prints TARGET=, CLOSES=, `---`, `title:<TAB><title>`, `--`, then the description.
+# CLOSES is the platform's closing-issue list when it is not empty; otherwise the
+# issues the description closes with a closing keyword (`Closes #12`, `fixes: #3`).
+# Exits 3 when the target is not a plain branch name, 1 when anything is missing
+# or malformed. argv: provider.
+CR_VIEW_PY='import json, re, sys
+try:
+    data = json.loads(sys.stdin.buffer.read())
+except ValueError:
+    sys.exit(1)
+mr = data.get("mr") if isinstance(data, dict) else None
+if not isinstance(mr, dict):
+    sys.exit(1)
+if sys.argv[1] == "gh":
+    target, title, body = mr.get("baseRefName"), mr.get("title"), mr.get("body")
+    refs, key = mr.get("closingIssuesReferences"), "number"
+else:
+    target, title, body = mr.get("target_branch"), mr.get("title"), mr.get("description")
+    refs, key = data.get("closes"), "iid"
+if body is None:
+    body = ""
+if not isinstance(title, str) or not isinstance(body, str) or not isinstance(refs, list):
+    sys.exit(1)
+if not isinstance(target, str) or not re.fullmatch(r"[A-Za-z0-9._/][A-Za-z0-9._/-]*", target):
+    sys.exit(3)
+closes = set()
+for ref in refs:
+    num = ref.get(key) if isinstance(ref, dict) else None
+    if type(num) is int and num > 0:
+        closes.add(num)  # an entry without a number (an external tracker) is not an issue here
+if not closes:
+    keyword = r"(?<![\w/])(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+#([0-9]+)\b"
+    closes = {int(m) for m in re.findall(keyword, body, re.IGNORECASE)}
+out = "TARGET=%s\nCLOSES=%s\n---\ntitle:\t%s\n--\n%s\n" % (
+    target, " ".join(str(c) for c in sorted(closes)), " ".join(title.splitlines()), body)
+sys.stdout.buffer.write(out.encode("utf-8"))'
+
+# The GitHub review threads and reviews of one pull request, one page of threads
+# per request (`gh api --paginate` fills $endCursor).
+THREADS_QUERY='query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviews(first: 100) { nodes { author { login } state body } }
+      reviewThreads(first: 100, after: $endCursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          isResolved path line originalLine
+          comments(first: 100) { nodes { author { login } body } }
+        }
+      }
+    }
+  }
+}'
+
+# Reads a JSON list on stdin and prints its length; exits 1 when it is not a list.
+COUNT_PY='import json, sys
+try:
+    items = json.loads(sys.stdin.buffer.read())
+except ValueError:
+    sys.exit(1)
+if not isinstance(items, list):
+    sys.exit(1)
+sys.stdout.write("%d\n" % len(items))'
+
+# Reads the review-thread pages on stdin — the slurped GraphQL pages (gh), or a list
+# of discussion pages (glab) — and prints the earlier review threads as plain text:
+# a `--- Thread <k> — <state> — <location>` header per thread, then each comment as
+# `@<author>:` and its body indented by two spaces; GitHub review bodies follow as
+# `--- Review by @<author> (<state>)`. GitLab system notes are left out. Prints
+# `(none)` when there is nothing. Exits 1 on a malformed response. argv: provider.
+THREADS_PY='import json, sys
+try:
+    pages = json.loads(sys.stdin.buffer.read())
+except ValueError:
+    sys.exit(1)
+out = []
+def text(value):
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError
+    return value
+def who(person, field):
+    return (person or {}).get(field) or "unknown"
+def place(path, line):
+    return "%s:%s" % (path, line) if path and line else (path or "no location")
+def header(k, state, path, line):
+    # One line: a path with a newline must not forge a line of the block.
+    out.append("--- Thread %d — %s — %s" % (k, state, " ".join(place(path, line).split())))
+def comment(author, body):
+    out.append("@%s:" % author)
+    out.extend("  " + line for line in (text(body).splitlines() or [""]))
+try:
+    if not isinstance(pages, list):
+        raise ValueError
+    if sys.argv[1] == "gh":
+        threads, reviews = [], []
+        for index, page in enumerate(pages):
+            pr = page["data"]["repository"]["pullRequest"]
+            threads.extend(pr["reviewThreads"]["nodes"])
+            if index == 0:
+                reviews = pr["reviews"]["nodes"]
+        for k, thread in enumerate(threads, 1):
+            line = thread.get("line") or thread.get("originalLine")
+            state = "resolved" if thread["isResolved"] else "unresolved"
+            header(k, state, text(thread.get("path")), line)
+            for c in thread["comments"]["nodes"]:
+                comment(who(c.get("author"), "login"), c.get("body"))
+        for review in reviews:
+            body = text(review.get("body"))
+            if body.strip():
+                out.append("--- Review by @%s (%s)" % (who(review.get("author"), "login"), review.get("state")))
+                out.extend("  " + line for line in body.splitlines())
+    else:
+        k = 0
+        for page in pages:
+            for discussion in page:
+                notes = [n for n in discussion["notes"] if not n.get("system")]
+                if not notes:
+                    continue
+                k += 1
+                resolvable = [n for n in notes if n.get("resolvable")]
+                if not resolvable:
+                    state = "not resolvable"
+                else:
+                    state = "resolved" if all(n.get("resolved") for n in resolvable) else "unresolved"
+                pos = notes[0].get("position") or {}
+                header(k, state, text(pos.get("new_path") or pos.get("old_path")), pos.get("new_line") or pos.get("old_line"))
+                for n in notes:
+                    comment(who(n.get("author"), "username"), n.get("body"))
+except (KeyError, TypeError, ValueError, AttributeError, IndexError):
+    sys.exit(1)
+sys.stdout.buffer.write(("\n".join(out) + "\n" if out else "(none)\n").encode("utf-8"))'
+
+# Plans a batched review. Reads the kept findings on stdin — a non-empty JSON list
+# of {area, severity, message, location?} — and diffs the review base (argv[2])
+# against HEAD. A finding whose location is `path:line` on a line the diff adds
+# becomes an inline comment; every other finding goes into the summary, grouped by
+# area. Prints a line `<inline> <in summary>`, then one JSON payload per line: for
+# gh the review (REQUEST_CHANGES at HEAD); for glab the bulk-publish request
+# (requested_changes, `ids` filled in later), then one draft note per inline
+# comment, positioned with the MR diff_refs (argv[3], the MR JSON).
+# Exits 2 on bad findings, 3 when the diff fails, 4 on unusable diff_refs.
+# argv: provider, base, MR JSON (glab) or "null".
+REVIEW_PY='import json, re, subprocess, sys
+provider, base = sys.argv[1], sys.argv[2]
+try:
+    findings = json.loads(sys.stdin.buffer.read())
+except ValueError:
+    sys.exit(2)
+if not isinstance(findings, list) or not findings:
+    sys.exit(2)
+for f in findings:
+    if not isinstance(f, dict):
+        sys.exit(2)
+    if not all(isinstance(f.get(k), str) and f[k].strip() for k in ("area", "severity", "message")):
+        sys.exit(2)
+    if f.get("location") is not None and not isinstance(f["location"], str):
+        sys.exit(2)
+def git(*args):
+    proc = subprocess.run(["git", "-c", "core.quotePath=false", *args], capture_output=True)
+    if proc.returncode != 0:
+        sys.stderr.buffer.write(proc.stderr)
+        sys.exit(3)
+    return proc.stdout.decode("utf-8", "replace")
+head = git("rev-parse", "HEAD").strip()
+added, old, new, in_header = {}, None, None, False
+for line in git("diff", "-U0", "--no-color", "--no-ext-diff", "--end-of-options", base, "HEAD", "--").split("\n"):
+    if line.startswith("diff --git "):
+        in_header, old, new = True, None, None
+    elif in_header and line.startswith("--- "):
+        # git ends a header path that holds a space with a TAB.
+        old = line[6:].rstrip("\t") if line.startswith("--- a/") else None
+    elif in_header and line.startswith("+++ "):
+        new = line[6:].rstrip("\t") if line.startswith("+++ b/") else None
+    elif line.startswith("@@"):
+        in_header = False
+        m = re.match(r"@@ -[0-9]+(?:,[0-9]+)? \+([0-9]+)(?:,([0-9]+))? @@", line)
+        if m and new:
+            start, count = int(m.group(1)), int(m.group(2) or "1")
+            added.setdefault(new, [old or new, set()])[1].update(range(start, start + count))
+def one_line(value):
+    return " ".join(value.split())
+inline, rest = [], []
+for f in findings:
+    loc = one_line(f.get("location") or "")
+    m = re.fullmatch(r"(?:\./)?(.+):([0-9]+)", loc)
+    if m and int(m.group(2)) in added.get(m.group(1), (None, ()))[1]:
+        path, line = m.group(1), int(m.group(2))
+        body = "**%s · %s** — %s" % (one_line(f["area"]), one_line(f["severity"]), f["message"].strip())
+        inline.append((path, added[path][0], line, body))
+    else:
+        rest.append((one_line(f["area"]), one_line(f["severity"]), loc, f["message"].strip()))
+summary = ["PAF review — changes requested (%d findings)." % len(findings)]
+if not rest:
+    summary += ["", "All findings are inline comments."]
+for area in dict.fromkeys(r[0] for r in rest):
+    summary += ["", "### " + area]
+    for _, severity, loc, message in (r for r in rest if r[0] == area):
+        message = "\n  ".join(message.splitlines())  # continuation lines stay under their bullet
+        summary.append("- **%s** `%s` — %s" % (severity, loc, message) if loc else "- **%s** — %s" % (severity, message))
+summary = "\n".join(summary)
+lines = ["%d %d" % (len(inline), len(rest))]
+if provider == "gh":
+    comments = [{"path": p, "line": n, "side": "RIGHT", "body": b} for p, _, n, b in inline]
+    lines.append(json.dumps({"commit_id": head, "event": "REQUEST_CHANGES", "body": summary, "comments": comments}))
+else:
+    lines.append(json.dumps({"note": summary, "reviewer_state": "requested_changes", "ids": []}))
+    if inline:
+        try:
+            refs = json.loads(sys.argv[3])["diff_refs"]
+            shas = {k: refs[k] for k in ("base_sha", "start_sha", "head_sha")}
+        except (ValueError, KeyError, TypeError):
+            sys.exit(4)
+        if not all(isinstance(v, str) and v for v in shas.values()):
+            sys.exit(4)
+        for path, old_path, line, body in inline:
+            position = dict(shas, position_type="text", old_path=old_path, new_path=path, new_line=line)
+            lines.append(json.dumps({"note": body, "position": position}))
+sys.stdout.buffer.write(("\n".join(lines) + "\n").encode("utf-8"))'
+
+# Fills the bulk-publish request (argv[1]) with the draft note ids (argv[2:]).
+BULK_PY='import json, sys
+request = json.loads(sys.argv[1])
+request["ids"] = [int(i) for i in sys.argv[2:]]
+sys.stdout.write(json.dumps(request))'
+
+# The create-note request body. stdin: the note, read as bytes.
+NOTE_REQUEST_PY='import json, sys
+json.dump({"body": sys.stdin.buffer.read().decode("utf-8")}, sys.stdout)'
+
+# POST a JSON payload to a provider REST endpoint and print the response. On
+# failure the response goes to stderr and the CLI's exit status is kept.
+# argv: provider, endpoint, payload.
+provider_post() {
+  local provider="$1" endpoint="$2" payload="$3" output rc=0
+  if [ "$provider" = "gh" ]; then
+    output="$(printf '%s' "$payload" | gh api --method POST \
+      -H "Content-Type: application/json" "$endpoint" --input -)" || rc=$?
+  else
+    output="$(printf '%s' "$payload" | glab api --hostname gitlab.com --method POST \
+      -H "Content-Type: application/json" "$endpoint" --input -)" || rc=$?
+  fi
+  if [ "$rc" -ne 0 ]; then
+    printf '%s\n' "$output" >&2
+    exit "$rc"
+  fi
+  printf '%s\n' "$output"
+}
+
+# The one MR/PR number a verb takes. argv: verb, then the verb's arguments.
+require_one_change_request() {
+  local verb="$1"
+  shift
+  [ $# -eq 1 ] || err "${verb}: exactly one MR/PR number is required"
+  require_number "$verb" "MR/PR number" "$1"
+}
+
+cmd_view_change_request() {
+  require_one_change_request view-change-request "$@"
+  local n="$1" provider
+  provider="$(resolve_provider)"
+  local mr closes="null" view rc=0
+  if [ "$provider" = "gh" ]; then
+    mr="$(gh pr view "$n" --json baseRefName,closingIssuesReferences,body,title </dev/null)" || exit
+  else
+    local id
+    id="$(glab_project_id)" || exit
+    mr="$(provider_api glab "projects/${id}/merge_requests/${n}")" || exit
+    closes="$(provider_api glab "projects/${id}/merge_requests/${n}/closes_issues?per_page=100")" || exit
+  fi
+  view="$(printf '{"mr":%s,"closes":%s}' "$mr" "$closes" | python3 -I -c "$CR_VIEW_PY" "$provider")" || rc=$?
+  [ "$rc" -ne 3 ] || err "view-change-request: the target branch of !${n} is not a plain branch name; not using it."
+  [ "$rc" -eq 0 ] || err "view-change-request: could not read the target branch, title, description and closing issues from the provider response."
+  printf '%s\n' "$view"
+}
+
+cmd_checkout_change_request() {
+  local n="" target=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --target) [ $# -ge 2 ] || err "checkout-change-request: --target requires a value"; target="$2"; shift 2 ;;
+      -*) err "checkout-change-request: unknown flag '$1'" ;;
+      *) [ -z "$n" ] || err "checkout-change-request: unexpected argument '$1'"; n="$1"; shift ;;
+    esac
+  done
+  [ -n "$n" ] || err "checkout-change-request: the MR/PR number is required"
+  require_number checkout-change-request "MR/PR number" "$n"
+  [[ "$target" =~ $PLAIN_BRANCH_RE ]] \
+    || err "checkout-change-request: --target must be a plain branch name; got '${target}'."
+  local provider ref head base
+  provider="$(detect_provider)"
+  if [ "$provider" = "gh" ]; then ref="pull/${n}/head"; else ref="merge-requests/${n}/head"; fi
+  # The MR/PR head (forks included) into review/<n>, reset when it already exists.
+  # Nothing is switched until the base is known, so a failure leaves the checkout as it was.
+  git fetch --quiet origin "$ref" </dev/null
+  head="$(git rev-parse FETCH_HEAD </dev/null)"
+  # The base is where the MR/PR branched off its target, not the target's tip.
+  git fetch --quiet origin "refs/heads/${target}" </dev/null
+  base="$(git merge-base "$head" FETCH_HEAD </dev/null)" \
+    || err "checkout-change-request: review/${n} shares no history with '${target}'."
+  # --no-overwrite-ignore: an ignored local file (.env) is never replaced by a tracked one.
+  git switch --quiet --no-overwrite-ignore -C "review/${n}" "$head" </dev/null
+  printf 'BRANCH=review/%s\nBASE=%s\n' "$n" "$base"
+}
+
+cmd_list_review_threads() {
+  require_one_change_request list-review-threads "$@"
+  local n="$1" provider pages
+  provider="$(resolve_provider)"
+  if [ "$provider" = "gh" ]; then
+    pages="$(provider_api gh graphql --paginate --slurp -F owner='{owner}' -F name='{repo}' \
+      -F "number=${n}" -f "query=${THREADS_QUERY}")" || exit
+  else
+    local id page count k=1
+    id="$(glab_project_id)" || exit
+    pages=""
+    while :; do
+      page="$(provider_api glab "projects/${id}/merge_requests/${n}/discussions?per_page=100&page=${k}")" || exit
+      count="$(printf '%s' "$page" | python3 -I -c "$COUNT_PY")" \
+        || err "list-review-threads: could not read the discussions of !${n} from the GitLab API response."
+      pages="${pages:+${pages},}${page}"
+      [ "$count" -ge 100 ] || break
+      k=$((k + 1))
+    done
+    pages="[${pages}]"
+  fi
+  printf '%s' "$pages" | python3 -I -c "$THREADS_PY" "$provider" \
+    || err "list-review-threads: could not read the review threads from the provider response."
+}
+
+cmd_post_review() {
+  local n="" base=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --base) [ $# -ge 2 ] || err "post-review: --base requires a value"; base="$2"; shift 2 ;;
+      -*) err "post-review: unknown flag '$1'" ;;
+      *) [ -z "$n" ] || err "post-review: unexpected argument '$1'"; n="$1"; shift ;;
+    esac
+  done
+  [ -n "$n" ] || err "post-review: the MR/PR number is required"
+  require_number post-review "MR/PR number" "$n"
+  [ -n "$base" ] || err "post-review: --base is required"
+  local findings
+  findings="$(read_stdin post-review)"
+  local provider id="" mr="null" plan rc=0
+  provider="$(resolve_provider)"
+  if [ "$provider" = "glab" ]; then
+    id="$(glab_project_id)" || exit
+    mr="$(provider_api glab "projects/${id}/merge_requests/${n}")" || exit
+  fi
+  plan="$(printf '%s' "$findings" | python3 -I -c "$REVIEW_PY" "$provider" "$base" "$mr")" || rc=$?
+  case "$rc" in
+    0) ;;
+    2) err "post-review: expected a non-empty JSON list of findings ({area, severity, message, location}) on stdin; nothing was posted." ;;
+    3) err "post-review: could not diff the review base '${base}' against HEAD; nothing was posted." ;;
+    *) err "post-review: could not read the merge request's diff_refs from the GitLab API response; nothing was posted." ;;
+  esac
+  local counts="${plan%%$'\n'*}" payloads="${plan#*$'\n'}"
+  local request="${payloads%%$'\n'*}" drafts=""
+  case "$payloads" in *$'\n'*) drafts="${payloads#*$'\n'}" ;; esac
+
+  if [ "$provider" = "gh" ]; then
+    provider_post gh "repos/{owner}/{repo}/pulls/${n}/reviews" "$request" >/dev/null
+  else
+    local ids=() draft response did
+    if [ -n "$drafts" ]; then
+      while IFS= read -r draft; do
+        response="$(provider_post glab "projects/${id}/merge_requests/${n}/draft_notes" "$draft")" \
+          || err "post-review: a draft note was rejected after ${#ids[@]} were created; nothing was published, but those unpublished drafts are visible to you on !${n}: delete them there before re-running."
+        did="$(printf '%s' "$response" | python3 -I -c "$ISSUE_ID_PY")" \
+          || err "post-review: could not read a draft note's id from the GitLab API response; nothing was published, but the unpublished drafts are visible to you on !${n}: delete them there before re-running."
+        ids+=("$did")
+      done <<< "$drafts"
+    fi
+    request="$(python3 -I -c "$BULK_PY" "$request" ${ids[@]+"${ids[@]}"})"
+    provider_post glab "projects/${id}/merge_requests/${n}/draft_notes/bulk_publish" "$request" >/dev/null
+  fi
+  printf 'INLINE=%s\nSUMMARY=%s\n' "${counts% *}" "${counts#* }"
+}
+
+cmd_comment_change_request() {
+  require_one_change_request comment-change-request "$@"
+  local n="$1" msg provider
+  msg="$(read_stdin comment-change-request)"
+  [ -n "$msg" ] || err "comment-change-request: nothing to post on stdin"
+  provider="$(resolve_provider)"
+  if [ "$provider" = "gh" ]; then
+    printf '%s' "$msg" | gh pr comment "$n" --body-file - >/dev/null
+  else
+    local id payload
+    id="$(glab_project_id)" || exit
+    payload="$(printf '%s' "$msg" | python3 -I -c "$NOTE_REQUEST_PY")"
+    provider_post glab "projects/${id}/merge_requests/${n}/notes" "$payload" >/dev/null
+  fi
+  printf 'COMMENTED=%s\n' "$n"
+}
+
+VERBS="provider, auth-status, create-issue, view-issue, comment-issue, edit-issue, list-labels, create-change-request, check-epic, create-epic, view-epic, add-to-epic, view-change-request, checkout-change-request, list-review-threads, post-review, comment-change-request"
 
 usage() {
   err "usage: paf-vcs <verb> [args...] — verbs: ${VERBS}"
@@ -682,6 +1111,11 @@ main() {
     create-epic) cmd_create_epic "$@" ;;
     view-epic) cmd_view_epic "$@" ;;
     add-to-epic) cmd_add_to_epic "$@" ;;
+    view-change-request) cmd_view_change_request "$@" ;;
+    checkout-change-request) cmd_checkout_change_request "$@" ;;
+    list-review-threads) cmd_list_review_threads "$@" ;;
+    post-review) cmd_post_review "$@" ;;
+    comment-change-request) cmd_comment_change_request "$@" ;;
     *) err "unknown verb '$verb' — verbs: ${VERBS}" ;;
   esac
 }
