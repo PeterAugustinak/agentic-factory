@@ -884,7 +884,7 @@ Implemented — see [`docs/skills/review.md`](skills/review.md) for the current 
 
 **One review that requests changes, never an approval**
 
-- **Decision:** Kept findings are posted as one review that requests changes: on GitHub one `POST …/pulls/<n>/reviews` with event `REQUEST_CHANGES`; on GitLab one draft note per inline comment, published together by `draft_notes/bulk_publish` with `reviewer_state: requested_changes` and the summary as its note, the `ids` naming only the drafts this run created. A finding on a line the MR/PR adds is an inline comment on that file and line; every other finding goes into the summary, grouped by area. Nothing kept posts one plain comment. PAF never posts a formal approval: the developer approves by hand.
+- **Decision:** Kept findings are posted as one review that requests changes: on GitHub one `POST …/pulls/<n>/reviews` with event `REQUEST_CHANGES`; on GitLab one draft note per inline comment, published together by `draft_notes/bulk_publish` with `reviewer_state: requested_changes` and the summary as its note, the `ids` naming only the drafts this run created. A finding on a line the MR/PR adds is an inline comment on that file and line; every other finding goes into the summary, grouped by area. A clean run posts one plain comment instead, once the pre-merge validation and the manual-test walkthrough have passed (below). PAF never posts a formal approval: the developer approves by hand.
 - **Why:** One batched review notifies the author once and carries a single review state. GitHub requires a review body with `REQUEST_CHANGES`, so the summary is never empty. GitLab's bulk publish sets the review state without recording an approval and falls back to `reviewed` when the user cannot request changes; naming the `ids` keeps the developer's own pending drafts unpublished. Only added lines are commentable on both platforms with the new-side line alone — an unchanged line needs its old-side line too on GitLab — so any other location goes into the summary rather than risking a rejected review.
 - **Source:** #197; (71) GitHub REST, create a review; (72) GitLab Draft Notes API; (73) GitLab Notes API.
 - **Accepted risk:** (a) A GitLab draft note rejected partway leaves the drafts created before it unpublished — visible only to the developer, who deletes them; the error says so. (b) Whether GitHub accepts a change request from the pull request's own author is not documented; a refusal stops the run with the platform's error and posts nothing.
@@ -896,9 +896,35 @@ Implemented — see [`docs/skills/review.md`](skills/review.md) for the current 
 - **Source:** #197; Claude Code documentation, settings and sub-agents (code.claude.com/docs).
 - **Accepted risk:** An MR/PR can carry `.claude/settings.json` hooks or `.claude/agents/*.md` that take effect once `review/<n>` is checked out — in the reviewers' headless runs, in an Agent-tool re-run, and in the developer's own running session. Claude Code watches the settings files and the agent folders and applies an edit to the running session, and a project agent outranks a user-level one of the same name (Claude Code documentation, settings and sub-agents). Restricting only the reviewer runs therefore cannot close it: the exposure follows from checking out in the developer's current checkout (the decision above), so it is accepted. The developer chose to review that MR/PR and runs the skill on code they decided to look at; `docs/skills/review.md` warns that `review/<n>` holds untrusted code.
 
+**Pre-merge validation before the success comment**
+
+- **Decision:** After a clean gate, and before any test data is prepared, `review` runs the project's full pre-merge validation command. Failed tests that the output names are re-run once each on their own, as in `check-out` (Flaky tests, above); every one passing counts as a pass. Any other failure is posted as one `pre-merge` finding that requests changes, with no developer gate and no walkthrough, and the run ends. As implemented: step 7 of `skills/paf-review/SKILL.md`.
+- **Why:** The pre-merge validation is a cheap, deterministic check, so it fails first, before the developer spends time on manual testing. A failing command is a result, not a judgement, so there is nothing for the developer to keep or drop. Running it before any data exists means the suite never runs against walkthrough records. A command that could not run (not found, environment down) produced no result, so it stops the run with nothing posted rather than blaming the MR/PR for the reviewer's environment.
+- **Source:** #198; #121 (the isolated re-run).
+- **Accepted risk:** The pre-merge validation and the test-data commands run the MR/PR author's code with the developer's privileges. This follows from checking the MR/PR out in the developer's current checkout (The checked-out MR/PR code is untrusted, above); the developer chose to review it.
+
+**A review never fixes**
+
+- **Decision:** `review` never edits the MR/PR's code and never runs the project's auto-fix command, not even on a pre-merge failure. As implemented: step 7 of `skills/paf-review/SKILL.md`.
+- **Why:** A review reports on the MR/PR as its author left it; a fix made during the review would be neither the author's change nor reviewed.
+- **Source:** #198.
+
+**Interactive manual-test walkthrough**
+
+- **Decision:** On a passing pre-merge validation, `review` derives manual test cases from the issue's acceptance criteria — the MR/PR description when there is no issue — and the diff, and asks the developer about one case at a time, stating the next case only after the developer has marked the current one passed or failed, with what they observed. A failed case is noted and the walkthrough continues. Any failed case is posted as changes requested, with its steps and the developer's observation; the success comment is posted only when every case passed, and lists them. As implemented: steps 8 and 9 of `skills/paf-review/SKILL.md`.
+- **Why:** A review of the diff and the issue cannot show that the change works in use. One case at a time, rather than a "How to test" list, means the developer always knows the exact next step, and a failure noted without stopping lets one walkthrough report every failed scenario.
+- **Source:** #198.
+
+**Test data from the project's own code; only its own records removed**
+
+- **Decision:** `review` creates the data a case needs through the project's own code paths — the framework's shell and ORM, existing fixtures or seed files, management commands or CLI, test factories — worked out from the repository on each run, never raw SQL and never a new file in the working tree. It notes every record it creates in its own context and, at the end of the walkthrough whatever the outcome, removes exactly those records, newest first, by key, through the project's own code, reporting any it could not remove. Data the application created while the developer tested is neither tracked nor removed. As implemented: step 8 of `skills/paf-review/SKILL.md`.
+- **Why:** Working the method out on each run keeps the skill project-agnostic without a new content area in the project instructions, which `init` would then have to check. The project's own code keeps the application's invariants that raw SQL bypasses. Removing only the records it created leaves the developer's testing untouched, and a list in the run's own context needs no new helper: creation and removal happen in the same run.
+- **Source:** #198.
+- **Accepted risk:** (a) Removing a record through the framework may cascade to records that reference it, including ones the application created during testing; PAF does not inspect the data model. (b) A session that ends abnormally mid-walkthrough loses the list and leaves its records in place.
+
 **Cost reported, no ledger entry**
 
-- **Decision:** A `review` run reports its cost, last, on a stop too, but writes no ledger entry: it marks and records with neither an issue number nor a branch, like `create-epic`. As implemented: steps 1 and 8 of `skills/paf-review/SKILL.md`.
+- **Decision:** A `review` run reports its cost, last, on a stop too, but writes no ledger entry: it marks and records with neither an issue number nor a branch, like `create-epic`. As implemented: steps 1 and 10 of `skills/paf-review/SKILL.md`.
 - **Why:** It invokes agents, so it is not exempt (Cost reporting, below). The MR/PR it reviews is not a feature of this developer's pipeline, so no `/paf:check-out` would ever total or clear a ledger for it.
 - **Source:** #197.
 

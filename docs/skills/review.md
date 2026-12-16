@@ -4,7 +4,7 @@ Human-facing documentation for the `review` skill. The operational definition is
 
 ## Purpose
 
-Give an MR/PR you review — usually someone else's — the same review PAF gives its own changes: check it out locally, run the PAF review agents on it, check it against its issue, and post the findings you keep back to the MR/PR. Re-runs after the author's fixes know the earlier review threads, so they do not repeat what was already raised. `review` is a **helper skill**: you invoke it yourself and it sits outside the feature pipeline.
+Give an MR/PR you review — usually someone else's — the same review PAF gives its own changes: check it out locally, run the PAF review agents on it, check it against its issue, and post the findings you keep back to the MR/PR. When you keep none, it runs the project's full pre-merge validation and then walks you through manual test cases one at a time, so a success comment means the tests pass and the change works in use. Re-runs after the author's fixes know the earlier review threads, so they do not repeat what was already raised. `review` is a **helper skill**: you invoke it yourself and it sits outside the feature pipeline.
 
 ## How to invoke
 
@@ -21,7 +21,9 @@ Re-run it only after the author has resolved all earlier threads: the gate lists
 ## What it posts
 
 - **Findings kept** → one review that **requests changes** (GitHub review event `REQUEST_CHANGES`; on GitLab, draft notes published together with the reviewer state `requested_changes`). A finding on a line the MR/PR adds becomes an inline comment on that file and line; every other one goes into the review's summary comment, grouped by area. It is never an approval.
-- **Nothing kept** → a success comment on the MR/PR. It is a comment only: you approve by hand.
+- **Nothing kept, pre-merge validation fails** → one finding in area `pre-merge`, quoting which check failed and the failing tests, posted the same way (requests changes). No gate and no walkthrough.
+- **Nothing kept, a manual test case fails** → one finding in area `manual-test` per failed case — its steps, the expected result and what you observed — posted the same way.
+- **Nothing kept, pre-merge passes and every case passes** → a success comment on the MR/PR that lists the walked-through test cases. It is a comment only: you approve by hand.
 
 ## How it works
 
@@ -31,10 +33,14 @@ Re-run it only after the author has resolved all earlier threads: the gate lists
 4. **Review input.** A helper writes one file under `~/.claude/paf/review-input/` (never in the project): the issue, the created files, the change manifest, and the MR/PR's earlier review threads — comments, replies and resolved state. Reviewers do not repeat a finding an open thread already raises, and do not re-raise one the author answered unless the answer is wrong.
 5. **Review.** The five review agents run in parallel; `quality-assurer` runs with them when an issue is known. Each finding's area is the agent that raised it.
 6. **Gate.** You get a numbered list of the findings — area, severity, location, one line each — and answer `post all`, `drop <numbers>` or `post none`. The MR/PR is clean only when nothing is kept.
-7. **Post.** The kept findings as one review that requests changes, or the success comment.
-8. **Output.** A short result overview, then the cost.
+7. **Pre-merge validation** (clean review only). Runs the project's full pre-merge command from the project instructions. If the command cannot run at all (not found, environment not running), the run stops with nothing posted. Failed tests named in its output are re-run once each on their own, with the project's test command, as a flakiness check; when they all pass, pre-merge counts as passed. Any other failure (lint, a test that fails again, output that names no test) is posted as a `pre-merge` finding and the run ends.
+8. **Manual-test walkthrough.** Derives test cases from the issue's acceptance criteria — or the MR/PR description when there is no issue — and the diff. Before a case that needs data, it creates the data through the project's own code (framework shell, fixtures or seed files, management commands or CLI, test factories — worked out from the repository on each run, never raw SQL) and puts the IDs, logins and URLs into the steps. It asks you about one case at a time; answer `passed` or `failed: <what you saw>`. A failed case is noted and the walkthrough goes on. At the end it removes every record it created, newest first, and reports any it could not remove; data the application created while you tested stays.
+9. **Post.** The kept findings, or the failed cases, as one review that requests changes; or the success comment listing the cases.
+10. **Output.** A short result overview, then the cost.
 
-Any failure stops the run with a `Result: failure` block; nothing is posted.
+`review` never edits the MR/PR's code and never runs the project's auto-fix command: it reports on the MR/PR as the author left it. The pre-merge validation and the data creation run the MR/PR author's code on your machine. Why: [`architecture.md` §5](../architecture.md#reviewing-an-existing-mrpr-review).
+
+Any other failure stops the run with a `Result: failure` block; nothing is posted.
 
 ## Agents used
 
@@ -49,7 +55,8 @@ Any failure stops the run with a `Result: failure` block; nothing is posted.
 
 ## Human interception points
 
-- **One gate** — the numbered findings list, with `AskUserQuestion`, before anything is posted. No answer stops the run with nothing posted.
+- **The findings gate** — the numbered findings list, with `AskUserQuestion`, before anything is posted. No answer stops the run with nothing posted.
+- **The walkthrough** — one `AskUserQuestion` per manual test case, the next case only after you answer. No answer removes the records the skill created, then stops the run with nothing posted.
 - A stop ends the run with a message; settle it and re-run `/paf:review`.
 
 ## Orchestration
@@ -75,9 +82,19 @@ Any failure stops the run with a `Result: failure` block; nothing is posted.
      v
   [human] numbered findings: post all / drop <numbers> / post none
      |                                   |
-     v  something kept                   v  nothing kept
+     |  something kept                   v  nothing kept
+     |                          [skill] full pre-merge validation
+     |                                  (failed tests re-run once each)
+     |                                   |
+     |<------------- fails --------------+
+     |                                   v  passes
+     |                          [skill+human] walkthrough, one case at a time
+     |                                  (test data in, cleaned up after)
+     |                                   |
+     |<--------- a case failed ----------+
+     v                                   v  every case passed
   [skill] paf-vcs post-review          [skill] paf-vcs comment-change-request
-     |      (one review, requests changes)  |      (success comment)
+     |      (one review, requests changes)  |      (success comment, lists the cases)
      v                                      v
   [skill] result overview, then cost
 ```
