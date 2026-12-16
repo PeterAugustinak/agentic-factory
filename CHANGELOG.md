@@ -5,6 +5,20 @@ All notable changes to PAF are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.44.0] - 2026-12-16
+
+### Added
+
+- New helper skill `/paf:review <mr-number> [issue-number]` reviews an existing MR/PR on GitHub or
+  GitLab: it checks the change out into `review/<n>`, runs the five PAF review agents (plus
+  `quality-assurer` against the linked issue), lets you pick which findings to keep, and posts them
+  as one review that requests changes. Re-runs read the earlier review threads and do not repeat
+  what was already raised (#197).
+- When `/paf:review` keeps no findings, it runs the project's full pre-merge validation and then
+  walks you through manual test cases one at a time, creating and later removing the test data it
+  needs; failures are posted as findings, and only a full pass posts a success comment listing the
+  tested cases (#198).
+
 ## [0.43.0] - 2026-12-14
 
 ### Added
