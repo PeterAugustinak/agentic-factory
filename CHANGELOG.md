@@ -5,6 +5,13 @@ All notable changes to PAF are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.45.1] - 2026-12-17
+
+### Fixed
+
+- On GitLab, a `/paf:review` finding that spans several lines now shows as a comment on the whole
+  line range instead of on its first line only (#205).
+
 ## [0.45.0] - 2026-12-17
 
 ### Added
