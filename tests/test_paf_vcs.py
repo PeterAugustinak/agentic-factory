@@ -1834,8 +1834,8 @@ class PostReviewTests(ChangeRequestRunner, unittest.TestCase):
         sha = hashlib.sha1(b"a.py").hexdigest()
         self.assertEqual(self.posts()[0][1]["position"], dict(
             self.SHAS, position_type="text", old_path="a.py", new_path="a.py", new_line=4,
-            line_range={"start": {"line_code": f"{sha}_0_3", "type": "new"},
-                        "end": {"line_code": f"{sha}_0_4", "type": "new"}}))
+            line_range={"start": {"line_code": f"{sha}_0_3", "type": "new", "old_line": None, "new_line": 3},
+                        "end": {"line_code": f"{sha}_0_4", "type": "new", "old_line": None, "new_line": 4}}))
 
     def test_gitlab_partial_range_is_a_position_less_note(self):
         proc = self.post("glab", findings=[self.finding("a.py:2-3")], answers=self.gl_answers(31))

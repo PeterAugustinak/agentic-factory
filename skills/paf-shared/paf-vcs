@@ -919,7 +919,9 @@ def diff_refs():
             sys.exit(4)
     return shas
 def line_code(path, line):
-    return {"line_code": "%s_0_%d" % (hashlib.sha1(path.encode("utf-8")).hexdigest(), line), "type": "new"}
+    # A range end needs old_line/new_line too, or GitLab draws a single-line comment.
+    return {"line_code": "%s_0_%d" % (hashlib.sha1(path.encode("utf-8")).hexdigest(), line),
+            "type": "new", "old_line": None, "new_line": line}
 inline, lines = 0, []
 for k, f in enumerate(findings, 1):
     loc = one_line(f.get("location") or "")
