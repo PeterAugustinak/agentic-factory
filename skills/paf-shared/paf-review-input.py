@@ -98,7 +98,9 @@ THREADS_TEXT = """
 
 The review threads already on this MR/PR: each thread's state (resolved, unresolved, or
 not resolvable), its location, and its comments and replies in order, then any review
-summaries. Do not report a finding an unresolved thread already raises. Do not re-raise a
+summaries and, on GitHub, the plain PR comments, which have no state: judge from their text
+and the replies after them whether they are still open. Do not report a finding an
+unresolved thread already raises. Do not re-raise a
 finding the author answered in a thread, unless the answer is wrong — then say in your
 finding why it is wrong.
 """
