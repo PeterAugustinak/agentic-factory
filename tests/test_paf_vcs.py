@@ -1995,5 +1995,161 @@ class CommentChangeRequestTests(ChangeRequestRunner, unittest.TestCase):
         self.assertEqual(proc.stdout, "")
 
 
+PAF_REPORT_REPO = "github.com/PeterAugustinak/agentic-factory"
+PAF_REPORT_URL = "https://github.com/PeterAugustinak/agentic-factory/issues/301"
+
+
+class ReportPafProblemTests(VcsRunner, unittest.TestCase):
+    """`report-paf-problem` posts to the fixed PAF repository, never the origin."""
+
+    def report(self, *args, stdin=NASTY_BODY, cwd=None, **stub_env):
+        self.install_stub("gh")
+        self.stub_env["PAF_STUB_OUTPUT"] = PAF_REPORT_URL + "\n"
+        self.stub_env.update(stub_env)
+        return self.vcs("report-paf-problem", *(args or ("--type", "bug", "--title", NASTY_TITLE)),
+                        stdin=stdin, cwd=cwd)
+
+    def write_version(self, config_dir, text):
+        os.makedirs(os.path.join(config_dir, "paf"), exist_ok=True)
+        with open(os.path.join(config_dir, "paf", "VERSION"), "w") as f:
+            f.write(text)
+
+    def create_call(self):
+        calls = self.calls()
+        self.assertEqual(len(calls), 2, calls)
+        self.assertEqual(calls[0]["argv"], ["auth", "status"])
+        return calls[1]
+
+    def test_posts_to_the_paf_repository_whatever_the_origin(self):
+        argv = ["issue", "create", "-R", PAF_REPORT_REPO, "--title", f"Bug: {NASTY_TITLE}",
+                "--body-file", "-"]
+        for origin in (GITHUB, GITLAB, "https://example.com/x/y.git", None):
+            with self.subTest(origin=origin):
+                self.fresh()
+                if origin:
+                    self.set_origin(origin)
+                proc = self.report()
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(self.create_call()["argv"], argv)
+
+    def test_works_outside_any_git_repository(self):
+        proc = self.report(cwd=self.home)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.create_call()["argv"][3], PAF_REPORT_REPO)
+
+    def test_type_sets_the_title_prefix_and_no_label(self):
+        for kind, prefix in (("bug", "Bug: "), ("suggestion", "Suggestion: ")):
+            with self.subTest(kind=kind):
+                self.fresh()
+                proc = self.report("--type", kind, "--title", "T")
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                argv = self.create_call()["argv"]
+                self.assertEqual(argv[argv.index("--title") + 1], f"{prefix}T")
+                self.assertNotIn("--label", argv)
+
+    def test_prints_the_identifier_lines(self):
+        proc = self.report()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(proc.stdout.startswith(f"NUMBER=301\nURL={PAF_REPORT_URL}\n---\n"),
+                        proc.stdout)
+
+    def test_body_goes_to_stdin_followed_by_the_installed_version(self):
+        self.write_version(os.path.join(self.home, ".claude"), "  0.44.0\n")
+        proc = self.report()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        call = self.create_call()
+        self.assertEqual(call["stdin"], f"{NASTY_BODY}\n\nPAF version: 0.44.0\n")
+        self.assertNotIn(NASTY_BODY, call["argv"])
+
+    def test_version_honours_claude_config_dir(self):
+        self.write_version(os.path.join(self.home, ".claude"), "0.1.0\n")
+        config = self._mkdir("config")
+        self.write_version(config, "0.44.0\n")
+        proc = self.report(CLAUDE_CONFIG_DIR=config)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(self.create_call()["stdin"].endswith("\n\nPAF version: 0.44.0\n"))
+
+    def test_missing_or_empty_version_is_unknown(self):
+        for content in (None, " \n"):
+            with self.subTest(content=content):
+                self.fresh()
+                if content is not None:
+                    self.write_version(os.path.join(self.home, ".claude"), content)
+                proc = self.report()
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                stdin = self.create_call()["stdin"]
+                self.assertTrue(stdin.endswith("\n\nPAF version: unknown (no installed VERSION file)\n"))
+                self.assertNotIn(self.home, stdin)
+
+    def test_an_unreadable_or_directory_version_is_unknown(self):
+        for kind in ("unreadable", "directory"):
+            with self.subTest(kind=kind):
+                self.fresh()
+                version = os.path.join(self.home, ".claude", "paf", "VERSION")
+                if kind == "directory":
+                    os.makedirs(version)
+                else:
+                    if os.geteuid() == 0:
+                        self.skipTest("root reads any file")
+                    self.write_version(os.path.join(self.home, ".claude"), "0.44.0\n")
+                    os.chmod(version, 0)
+                try:
+                    proc = self.report()
+                finally:
+                    if kind == "unreadable":
+                        os.chmod(version, 0o644)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertTrue(self.create_call()["stdin"].endswith(
+                    "\n\nPAF version: unknown (no installed VERSION file)\n"))
+
+    def test_missing_stdin_fails_instead_of_hanging(self):
+        try:
+            primary, replica = os.openpty()
+        except (AttributeError, OSError) as exc:
+            self.skipTest(f"no pty available: {exc}")
+        self.addCleanup(os.close, primary)
+        self.addCleanup(os.close, replica)
+        self.install_stub("gh")
+        proc = subprocess.run(
+            [str(PAF_VCS), "report-paf-problem", "--type", "bug", "--title", "T"],
+            cwd=self.home, stdin=replica, capture_output=True, text=True,
+            env=self.env(), timeout=10,
+        )
+        self.assertFailed(proc, "report-paf-problem: expected content on stdin")
+        self.assertEqual(self.calls(), [])
+
+    def test_bad_arguments_and_an_empty_body_call_no_cli(self):
+        cases = {
+            ("--title", "T"): "--type must be 'bug' or 'suggestion'",
+            ("--type", "feature", "--title", "T"): "--type must be 'bug' or 'suggestion'",
+            ("--type", "bug"): "--title is required",
+            ("--type", "bug", "--title", "T", "--label", "x"): "unknown flag '--label'",
+        }
+        for args, fragment in cases.items():
+            with self.subTest(args=args):
+                self.fresh()
+                self.assertFailed(self.report(*args), fragment)
+                self.assertEqual(self.calls(), [])
+        self.fresh()
+        self.assertFailed(self.report(stdin=""), "the body on stdin is empty")
+        self.assertEqual(self.calls(), [])
+
+    def test_gh_not_installed_posts_nothing(self):
+        proc = self.vcs("report-paf-problem", "--type", "bug", "--title", "T", stdin="b")
+        self.assertFailed(proc, "'gh' is required but not installed")
+        self.assertEqual(self.calls(), [])
+
+    def test_gh_not_authenticated_posts_nothing(self):
+        proc = self.report(PAF_STUB_AUTH_RC="1")
+        self.assertFailed(proc, "'gh' is not authenticated")
+        self.assertEqual([c["argv"] for c in self.calls()], [["auth", "status"]])
+
+    def test_a_failed_create_surfaces_its_output_and_status(self):
+        proc = self.report(PAF_STUB_RC="4", PAF_STUB_OUTPUT="", PAF_STUB_STDERR="boom\n")
+        self.assertEqual(proc.returncode, 4)
+        self.assertIn("boom", proc.stderr)
+        self.assertEqual(proc.stdout, "")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -46,8 +46,8 @@ class FrontmatterRegistrationTests(unittest.TestCase):
         self.assertEqual(
             [p.parent.name for p in SKILLS],
             ["paf-check-out", "paf-clean-up", "paf-create-epic", "paf-create-issue",
-             "paf-create-issues-from-epic", "paf-implement-issue", "paf-init", "paf-review",
-             "paf-upgrade-issue-to-paf"],
+             "paf-create-issues-from-epic", "paf-implement-issue", "paf-init",
+             "paf-report-paf-problem", "paf-review", "paf-upgrade-issue-to-paf"],
         )
         self.assertTrue(AGENTS)
 
@@ -81,6 +81,11 @@ class SkillFrontmatterContractTests(unittest.TestCase):
     def test_review_is_named_and_explicit_invocation_only(self):
         fm = frontmatter(REPO_ROOT / "skills" / "paf-review" / "SKILL.md")
         self.assertIn('name: "paf:review"', fm)
+        self.assertIn("disable-model-invocation: true", fm)
+
+    def test_report_paf_problem_is_named_and_explicit_invocation_only(self):
+        fm = frontmatter(REPO_ROOT / "skills" / "paf-report-paf-problem" / "SKILL.md")
+        self.assertIn('name: "paf:report-paf-problem"', fm)
         self.assertIn("disable-model-invocation: true", fm)
 
 

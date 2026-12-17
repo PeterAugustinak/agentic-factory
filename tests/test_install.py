@@ -44,6 +44,7 @@ Helper skills (specific purposes):
   /paf:clean-up
   /paf:create-epic
   /paf:create-issues-from-epic
+  /paf:report-paf-problem
   /paf:review
   /paf:upgrade-issue-to-paf
 """
@@ -150,7 +151,8 @@ class InstallTests(ScriptRunner, unittest.TestCase):
         self.assertNotIn("/paf:zz-extra", core)
         self.assertEqual(helpers.split("\n\n")[0].splitlines(),
                          ["  /paf:clean-up", "  /paf:create-epic", "  /paf:create-issues-from-epic",
-                          "  /paf:review", "  /paf:upgrade-issue-to-paf", "  /paf:zz-extra"])
+                          "  /paf:report-paf-problem", "  /paf:review",
+                          "  /paf:upgrade-issue-to-paf", "  /paf:zz-extra"])
 
     def test_reinstall_is_idempotent(self):
         self.write_settings({"hooks": {"PreToolUse": [OLD_PAF_ENTRY, USER_PRE_ENTRY]}})
