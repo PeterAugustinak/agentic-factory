@@ -73,12 +73,17 @@
 # `BASE=<the merge base of the head and origin's target branch>`.
 # `list-review-threads` prints the earlier review threads as plain text, or
 # `(none)`. `post-review` posts the kept findings (a JSON list of
-# {area, severity, message, location} on stdin) as ONE review that requests
-# changes — never an approval: a finding on a line the diff from `--base` to HEAD
-# adds becomes an inline comment, every other one goes into the summary, grouped
-# by area — and prints `INLINE=<n>` and `SUMMARY=<n>`. On GitLab the inline
-# comments are draft notes published with `reviewer_state: requested_changes`;
-# only the drafts this run created are published. `comment-change-request` posts
+# {area, severity, message, location} on stdin) one thread per finding, its body
+# `**[<area>]** <message>` without the severity: a finding whose location is
+# `path:line` or `path:start-end` on lines the diff from `--base` to HEAD all adds
+# is an inline comment on that line or range; every other one is its own thread —
+# on GitHub a file-level comment when its file is in the diff, otherwise a plain
+# PR comment; on GitLab a draft note with no position — led by its location. No
+# review state and no summary comment are posted, and never an approval. GitHub
+# posts each comment on its own and stops at the first rejection, naming the
+# findings posted and not posted; GitLab creates every draft note first, then
+# publishes only the drafts this run created, together. It prints `INLINE=<n>`
+# and `OTHER=<n>`. `comment-change-request` posts
 # one comment on the MR/PR and prints `COMMENTED=<n>`.
 
 set -euo pipefail
@@ -727,12 +732,13 @@ out = "TARGET=%s\nCLOSES=%s\n---\ntitle:\t%s\n--\n%s\n" % (
     target, " ".join(str(c) for c in sorted(closes)), " ".join(title.splitlines()), body)
 sys.stdout.buffer.write(out.encode("utf-8"))'
 
-# The GitHub review threads and reviews of one pull request, one page of threads
+# The GitHub review threads, reviews and plain comments of one pull request, one page of threads
 # per request (`gh api --paginate` fills $endCursor).
 THREADS_QUERY='query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
-      reviews(first: 100) { nodes { author { login } state body } }
+      reviews(last: 100) { nodes { author { login } state body } }
+      comments(last: 100) { nodes { author { login } body } }
       reviewThreads(first: 100, after: $endCursor) {
         pageInfo { hasNextPage endCursor }
         nodes {
@@ -758,8 +764,10 @@ sys.stdout.write("%d\n" % len(items))'
 # of discussion pages (glab) — and prints the earlier review threads as plain text:
 # a `--- Thread <k> — <state> — <location>` header per thread, then each comment as
 # `@<author>:` and its body indented by two spaces; GitHub review bodies follow as
-# `--- Review by @<author> (<state>)`. GitLab system notes are left out. Prints
-# `(none)` when there is nothing. Exits 1 on a malformed response. argv: provider.
+# `--- Review by @<author> (<state>)`, then GitHub plain PR comments as
+# `--- Comment by @<author>` (they have no state). GitLab system notes are left
+# out. Prints `(none)` when there is nothing. Exits 1 on a malformed response.
+# argv: provider.
 THREADS_PY='import json, sys
 try:
     pages = json.loads(sys.stdin.buffer.read())
@@ -782,16 +790,22 @@ def header(k, state, path, line):
 def comment(author, body):
     out.append("@%s:" % author)
     out.extend("  " + line for line in (text(body).splitlines() or [""]))
+def note(title, who_text, body):
+    body = text(body)
+    if body.strip():
+        out.append("--- %s by @%s" % (title, who_text))
+        out.extend("  " + line for line in body.splitlines())
 try:
     if not isinstance(pages, list):
         raise ValueError
     if sys.argv[1] == "gh":
-        threads, reviews = [], []
+        threads, reviews, comments = [], [], []
         for index, page in enumerate(pages):
             pr = page["data"]["repository"]["pullRequest"]
             threads.extend(pr["reviewThreads"]["nodes"])
             if index == 0:
                 reviews = pr["reviews"]["nodes"]
+                comments = (pr.get("comments") or {}).get("nodes") or []
         for k, thread in enumerate(threads, 1):
             line = thread.get("line") or thread.get("originalLine")
             state = "resolved" if thread["isResolved"] else "unresolved"
@@ -799,10 +813,9 @@ try:
             for c in thread["comments"]["nodes"]:
                 comment(who(c.get("author"), "login"), c.get("body"))
         for review in reviews:
-            body = text(review.get("body"))
-            if body.strip():
-                out.append("--- Review by @%s (%s)" % (who(review.get("author"), "login"), review.get("state")))
-                out.extend("  " + line for line in body.splitlines())
+            note("Review", "%s (%s)" % (who(review.get("author"), "login"), review.get("state")), review.get("body"))
+        for c in comments:
+            note("Comment", who(c.get("author"), "login"), c.get("body"))
     else:
         k = 0
         for page in pages:
@@ -824,17 +837,21 @@ except (KeyError, TypeError, ValueError, AttributeError, IndexError):
     sys.exit(1)
 sys.stdout.buffer.write(("\n".join(out) + "\n" if out else "(none)\n").encode("utf-8"))'
 
-# Plans a batched review. Reads the kept findings on stdin — a non-empty JSON list
-# of {area, severity, message, location?} — and diffs the review base (argv[2])
-# against HEAD. A finding whose location is `path:line` on a line the diff adds
-# becomes an inline comment; every other finding goes into the summary, grouped by
-# area. Prints a line `<inline> <in summary>`, then one JSON payload per line: for
-# gh the review (REQUEST_CHANGES at HEAD); for glab the bulk-publish request
-# (requested_changes, `ids` filled in later), then one draft note per inline
-# comment, positioned with the MR diff_refs (argv[3], the MR JSON).
+# Plans the review threads. Reads the kept findings on stdin — a non-empty JSON
+# list of {area, severity, message, location?} — and diffs the review base
+# (argv[2]) against HEAD. Each finding is one thread, its body
+# `**[<area>]** <message>` (the severity is not posted). A finding whose location
+# is `path:line` or `path:start-end` on lines the diff all adds is an inline
+# comment on that line or range; every other one leads its body with its
+# location: for gh a file-level comment when the path is in the diff, otherwise
+# a plain PR comment; for glab a draft note with no position. Inline glab drafts
+# are positioned with the MR diff_refs (argv[3], the MR JSON). Prints a line
+# `<inline> <other>`, then one line per finding, in input order:
+# `<kind><TAB><label><TAB><payload JSON>` — kind `pulls` (gh review comment),
+# `issues` (gh PR comment) or `draft` (glab draft note); label `#<k> <location>`.
 # Exits 2 on bad findings, 3 when the diff fails, 4 on unusable diff_refs.
 # argv: provider, base, MR JSON (glab) or "null".
-REVIEW_PY='import json, re, subprocess, sys
+REVIEW_PY='import hashlib, json, re, subprocess, sys
 provider, base = sys.argv[1], sys.argv[2]
 try:
     findings = json.loads(sys.stdin.buffer.read())
@@ -856,7 +873,7 @@ def git(*args):
         sys.exit(3)
     return proc.stdout.decode("utf-8", "replace")
 head = git("rev-parse", "HEAD").strip()
-added, old, new, in_header = {}, None, None, False
+added, files, old, new, in_header = {}, set(), None, None, False
 for line in git("diff", "-U0", "--no-color", "--no-ext-diff", "--end-of-options", base, "HEAD", "--").split("\n"):
     if line.startswith("diff --git "):
         in_header, old, new = True, None, None
@@ -865,6 +882,8 @@ for line in git("diff", "-U0", "--no-color", "--no-ext-diff", "--end-of-options"
         old = line[6:].rstrip("\t") if line.startswith("--- a/") else None
     elif in_header and line.startswith("+++ "):
         new = line[6:].rstrip("\t") if line.startswith("+++ b/") else None
+        if new or old:
+            files.add(new or old)
     elif line.startswith("@@"):
         in_header = False
         m = re.match(r"@@ -[0-9]+(?:,[0-9]+)? \+([0-9]+)(?:,([0-9]+))? @@", line)
@@ -873,32 +892,10 @@ for line in git("diff", "-U0", "--no-color", "--no-ext-diff", "--end-of-options"
             added.setdefault(new, [old or new, set()])[1].update(range(start, start + count))
 def one_line(value):
     return " ".join(value.split())
-inline, rest = [], []
-for f in findings:
-    loc = one_line(f.get("location") or "")
-    m = re.fullmatch(r"(?:\./)?(.+):([0-9]+)", loc)
-    if m and int(m.group(2)) in added.get(m.group(1), (None, ()))[1]:
-        path, line = m.group(1), int(m.group(2))
-        body = "**%s · %s** — %s" % (one_line(f["area"]), one_line(f["severity"]), f["message"].strip())
-        inline.append((path, added[path][0], line, body))
-    else:
-        rest.append((one_line(f["area"]), one_line(f["severity"]), loc, f["message"].strip()))
-summary = ["PAF review — changes requested (%d findings)." % len(findings)]
-if not rest:
-    summary += ["", "All findings are inline comments."]
-for area in dict.fromkeys(r[0] for r in rest):
-    summary += ["", "### " + area]
-    for _, severity, loc, message in (r for r in rest if r[0] == area):
-        message = "\n  ".join(message.splitlines())  # continuation lines stay under their bullet
-        summary.append("- **%s** `%s` — %s" % (severity, loc, message) if loc else "- **%s** — %s" % (severity, message))
-summary = "\n".join(summary)
-lines = ["%d %d" % (len(inline), len(rest))]
-if provider == "gh":
-    comments = [{"path": p, "line": n, "side": "RIGHT", "body": b} for p, _, n, b in inline]
-    lines.append(json.dumps({"commit_id": head, "event": "REQUEST_CHANGES", "body": summary, "comments": comments}))
-else:
-    lines.append(json.dumps({"note": summary, "reviewer_state": "requested_changes", "ids": []}))
-    if inline:
+shas = None
+def diff_refs():
+    global shas
+    if shas is None:
         try:
             refs = json.loads(sys.argv[3])["diff_refs"]
             shas = {k: refs[k] for k in ("base_sha", "start_sha", "head_sha")}
@@ -906,16 +903,54 @@ else:
             sys.exit(4)
         if not all(isinstance(v, str) and v for v in shas.values()):
             sys.exit(4)
-        for path, old_path, line, body in inline:
-            position = dict(shas, position_type="text", old_path=old_path, new_path=path, new_line=line)
-            lines.append(json.dumps({"note": body, "position": position}))
+    return shas
+def line_code(path, line):
+    return {"line_code": "%s_0_%d" % (hashlib.sha1(path.encode("utf-8")).hexdigest(), line), "type": "new"}
+inline, lines = 0, []
+for k, f in enumerate(findings, 1):
+    loc = one_line(f.get("location") or "")
+    label = "#%d %s" % (k, loc) if loc else "#%d" % k
+    tag = "**[%s]** " % one_line(f["area"])
+    message = f["message"].strip()
+    m = re.fullmatch(r"(?:\./)?(.+):([0-9]+)(?:-([0-9]+))?", loc)
+    path = m.group(1) if m else (loc if loc in files else None)  # a bare path: its whole file
+    is_inline = False
+    if m:
+        start, end = int(m.group(2)), int(m.group(3) or m.group(2))
+        lines_added = added.get(path, (None, set()))[1]
+        is_inline = start <= end and all(n in lines_added for n in range(start, end + 1))
+    if is_inline:
+        inline += 1
+        body = tag + message
+        if provider == "gh":
+            kind = "pulls"
+            payload = {"commit_id": head, "path": path, "body": body, "line": end, "side": "RIGHT"}
+            if start < end:
+                payload.update(start_line=start, start_side="RIGHT")
+        else:
+            kind = "draft"
+            position = dict(diff_refs(), position_type="text", old_path=added[path][0], new_path=path, new_line=end)
+            if start < end:
+                position["line_range"] = {"start": line_code(path, start), "end": line_code(path, end)}
+            payload = {"note": body, "position": position}
+    else:
+        body = tag + ("`%s` — " % loc if loc else "") + message
+        if provider == "gh" and path in files:
+            kind, payload = "pulls", {"commit_id": head, "path": path, "body": body, "subject_type": "file"}
+        elif provider == "gh":
+            # The REST issue-comment endpoint, not `gh pr comment`: every GitHub post here is
+            # a JSON payload through provider_post, inside the stop-and-name loop.
+            kind, payload = "issues", {"body": body}
+        else:
+            kind, payload = "draft", {"note": body}
+    lines.append("%s\t%s\t%s" % (kind, label, json.dumps(payload)))
+lines.insert(0, "%d %d" % (inline, len(findings) - inline))
 sys.stdout.buffer.write(("\n".join(lines) + "\n").encode("utf-8"))'
 
-# Fills the bulk-publish request (argv[1]) with the draft note ids (argv[2:]).
+# The bulk-publish request: only the draft note ids (argv[1:]) this run created —
+# no `note` and no `reviewer_state`.
 BULK_PY='import json, sys
-request = json.loads(sys.argv[1])
-request["ids"] = [int(i) for i in sys.argv[2:]]
-sys.stdout.write(json.dumps(request))'
+sys.stdout.write(json.dumps({"ids": [int(i) for i in sys.argv[1:]]}))'
 
 # The create-note request body. stdin: the note, read as bytes.
 NOTE_REQUEST_PY='import json, sys
@@ -1048,27 +1083,39 @@ cmd_post_review() {
     3) err "post-review: could not diff the review base '${base}' against HEAD; nothing was posted." ;;
     *) err "post-review: could not read the merge request's diff_refs from the GitLab API response; nothing was posted." ;;
   esac
-  local counts="${plan%%$'\n'*}" payloads="${plan#*$'\n'}"
-  local request="${payloads%%$'\n'*}" drafts=""
-  case "$payloads" in *$'\n'*) drafts="${payloads#*$'\n'}" ;; esac
+  local counts="${plan%%$'\n'*}" kind label payload
+  local kinds=() labels=() payloads=()
+  while IFS=$'\t' read -r kind label payload; do
+    kinds+=("$kind")
+    labels+=("$label")
+    payloads+=("$payload")
+  done <<< "${plan#*$'\n'}"
 
   if [ "$provider" = "gh" ]; then
-    provider_post gh "repos/{owner}/{repo}/pulls/${n}/reviews" "$request" >/dev/null
+    local i j posted rest
+    for i in "${!payloads[@]}"; do
+      if ! ( provider_post gh "repos/{owner}/{repo}/${kinds[$i]}/${n}/comments" "${payloads[$i]}" >/dev/null ); then
+        posted=""
+        rest=""
+        for j in "${!labels[@]}"; do
+          if [ "$j" -lt "$i" ]; then posted="${posted:+${posted}, }${labels[$j]}"; else rest="${rest:+${rest}, }${labels[$j]}"; fi
+        done
+        err "post-review: finding ${labels[$i]} was rejected, so posting stopped; posted on #${n}: ${posted:-none}; not posted: ${rest} (numbered by position in the list sent to post-review)."
+      fi
+    done
   else
-    local ids=() draft response did
-    if [ -n "$drafts" ]; then
-      while IFS= read -r draft; do
-        response="$(provider_post glab "projects/${id}/merge_requests/${n}/draft_notes" "$draft")" \
-          || err "post-review: a draft note was rejected after ${#ids[@]} were created; nothing was published, but those unpublished drafts are visible to you on !${n}: delete them there before re-running."
-        did="$(printf '%s' "$response" | python3 -I -c "$ISSUE_ID_PY")" \
-          || err "post-review: could not read a draft note's id from the GitLab API response; nothing was published, but the unpublished drafts are visible to you on !${n}: delete them there before re-running."
-        ids+=("$did")
-      done <<< "$drafts"
-    fi
-    request="$(python3 -I -c "$BULK_PY" "$request" ${ids[@]+"${ids[@]}"})"
-    provider_post glab "projects/${id}/merge_requests/${n}/draft_notes/bulk_publish" "$request" >/dev/null
+    local ids=() response did
+    for payload in "${payloads[@]}"; do
+      response="$(provider_post glab "projects/${id}/merge_requests/${n}/draft_notes" "$payload")" \
+        || err "post-review: a draft note was rejected after ${#ids[@]} were created; nothing was published, but those unpublished drafts are visible to you on !${n}: delete them there before re-running."
+      did="$(printf '%s' "$response" | python3 -I -c "$ISSUE_ID_PY")" \
+        || err "post-review: could not read a draft note's id from the GitLab API response; nothing was published, but the unpublished drafts are visible to you on !${n}: delete them there before re-running."
+      ids+=("$did")
+    done
+    provider_post glab "projects/${id}/merge_requests/${n}/draft_notes/bulk_publish" \
+      "$(python3 -I -c "$BULK_PY" "${ids[@]}")" >/dev/null
   fi
-  printf 'INLINE=%s\nSUMMARY=%s\n' "${counts% *}" "${counts#* }"
+  printf 'INLINE=%s\nOTHER=%s\n' "${counts% *}" "${counts#* }"
 }
 
 cmd_comment_change_request() {

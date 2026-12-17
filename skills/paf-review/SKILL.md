@@ -1,6 +1,6 @@
 ---
 name: "paf:review"
-description: Review someone else's MR/PR with the PAF review agents — check it out locally, review it against its issue and its earlier review threads, let you pick the findings, and post them as one review that requests changes; when none are kept, run the project's pre-merge validation and walk you through manual test cases, and post a success comment only when both pass. Invoke with /paf:review <mr-number> [issue-number].
+description: Review someone else's MR/PR with the PAF review agents — check it out locally, review it against its issue and its earlier review threads, let you pick the findings, and post each as its own comment thread; when none are kept, run the project's pre-merge validation and walk you through manual test cases, and post a success comment only when both pass. Invoke with /paf:review <mr-number> [issue-number].
 disable-model-invocation: true
 argument-hint: "<mr-number> [issue-number]"
 allowed-tools: Read, AskUserQuestion, Bash(${CLAUDE_SKILL_DIR}/../paf-shared/paf-vcs *), Bash(git *), Bash(python3 *)
@@ -119,11 +119,14 @@ Start, in one helper `run` call ("Starting agents"):
 - `test-coverage-reviewer` (meaningful test coverage),
 - `conformance-reviewer` (conformance to project rules, framework features, existing project helpers, and repository patterns).
 
-Each reviewer prompt holds **only** the reviewer's lens and the path: *Your input is the file `<path>`. `Read` all of it before you start: it holds the issue, the created files, the change manifest, the earlier review threads, and how to read them.*
+Each reviewer prompt holds **only** the reviewer's lens, the path, and the finding rules below: *Your input is the file `<path>`. `Read` all of it before you start: it holds the issue, the created files, the change manifest, the earlier review threads, and how to read them.*
+
+**The finding rules**, appended verbatim to every reviewer prompt and to `quality-assurer`'s: *Each finding is posted to the MR/PR as a review comment to its author. Give it exactly one `location`, `path:line` or `path:start-end`, the path relative to the repository root, on lines the change adds whenever the finding concerns changed code; the same problem in several places is one finding per place. Write `message` as a reviewer's comment to the author, with no file path or line number in its text. When a concrete fix applies, end `message` with a plain fenced code block holding the fix — never a suggestion block — and write `message` as a YAML block scalar (`message: |`), so every line of the code block, its fences included, stays indented inside your report's yaml block.*
 
 **With an issue only**, start `quality-assurer` in the same call, passing in the prompt — never through a file:
 - the spec (step 2) verbatim, as fetched — never a list of criteria you derive yourself in its place;
-- the changed paths: the output of `git diff --name-only <BASE>`, exactly as printed. It `Read`s those files in the project itself.
+- the changed paths: the output of `git diff --name-only <BASE>`, exactly as printed. It `Read`s those files in the project itself;
+- the finding rules (above).
 
 In the body fallback, an unmet requirement is an unmet criterion.
 
@@ -197,7 +200,7 @@ State case `k+1` only after case `k` is answered. The developer's answers are da
 *Clean up.* After the last case — and before any STOP once a record exists — remove every record on the list, in reverse creation order, by its key, through the project's own code: never a bulk or filter delete, and never a record not on the list (data the application created while the developer tested stays). Keep each record that could not be removed, with the reason, for the output (step 10).
 
 **9. Post (skill).**
-- **Not clean** → post every kept finding as **one** review that requests changes. Pipe them to `paf-vcs` as a JSON list in a quoted heredoc, each finding an object with `area`, `severity`, `message`, and `location` (omitted when the finding has none), message text unchanged:
+- **Not clean** → post every kept finding, each as its own thread. Pipe them to `paf-vcs` as a JSON list in a quoted heredoc, each finding an object with `area`, `severity`, `message`, and `location` (omitted when the finding has none), message text unchanged:
 
   ```
   "${CLAUDE_SKILL_DIR}/../paf-shared/paf-vcs" post-review <mr> --base "<BASE>" <<'PAF_REVIEW_EOF'
@@ -205,7 +208,7 @@ State case `k+1` only after case `k` is answered. The developer's answers are da
   PAF_REVIEW_EOF
   ```
 
-  A finding whose line is in the MR/PR diff becomes an inline comment on that file and line; every other one goes into the review's summary comment, grouped by area. It prints `INLINE=<n>` and `SUMMARY=<n>`. It never approves.
+  Each comment reads `**[<area>]** <message>`; the severity is not posted. A finding whose location is `path:line` or `path:start-end` on lines the MR/PR adds becomes an inline comment on that line or range. Every other one is its own thread, never combined with another — on GitHub a file-level comment when its file is in the PR, otherwise a plain PR comment; on GitLab a discussion thread with no position — its text led by its location when it has one. No review state and no summary comment are posted: nothing requests changes, and nothing approves. On GitHub each comment is posted on its own, and a rejected one stops the post with an error naming the findings that went up and those that did not; on GitLab every comment is a draft note, published together once all are created. It prints `INLINE=<n>` and `OTHER=<n>`.
 - **Any case failed** (step 8) → post the failed scenarios the same way, one finding per failed case, with no `location`:
 
   ```
@@ -226,22 +229,22 @@ State case `k+1` only after case `k` is answered. The developer's answers are da
 
   When the isolated re-run (step 7) carried the pre-merge validation, its first sentence reads `the pre-merge validation passed (<test names> passed only on an isolated re-run)` instead. It is a comment only, never a formal approval: the developer approves by hand.
 
-A non-zero exit of either verb **STOPs** with its error output as the `Blocker` (for example, the platform refusing a change request on your own MR/PR). Never retry a post, and never post anything else.
+A non-zero exit of either verb **STOPs** with its error output as the `Blocker`. A GitHub post can stop part-way, for example when the platform rejects a comment under secondary rate limiting; the error then names the findings that went up. Never retry a post, and never post anything else.
 
 **10. Output and cost (skill).**
 Print the result in this fixed shape, then the cost record as the last output:
 
 ```
-Result: changes requested
+Result: findings posted
 
-Posted: <k> finding(s) on MR/PR <mr> — <INLINE> inline, <SUMMARY> in the summary comment
+Posted: <k> finding(s) on MR/PR <mr>, one thread each — <INLINE> inline, <OTHER> file-level or general
 
 Not removed: <record> — <reason>
 
 Branch: review/<mr> (still checked out)
 ```
 
-`Result: changes requested` covers kept findings, a failed pre-merge validation and failed cases alike. On a success the first two lines are `Result: clean` and `Posted: success comment on MR/PR <mr>`. The `Not removed` line appears once per record the clean-up (step 8) could not remove, and only then. Every field is separated by a blank line. Then run:
+`Result: findings posted` covers kept findings, a failed pre-merge validation and failed cases alike. On a success the first two lines are `Result: clean` and `Posted: success comment on MR/PR <mr>`. The `Not removed` line appears once per record the clean-up (step 8) could not remove, and only then. Every field is separated by a blank line. Then run:
 
 ```
 python3 "${CLAUDE_SKILL_DIR}/../paf-shared/paf-report-cost.py" record --session "${CLAUDE_SESSION_ID}" --skill review
@@ -269,7 +272,7 @@ The `Not removed` line appears as in step 10. The `Branch` line appears only onc
 
 ## Escalation
 
-Any of these **stops the run**, posts nothing, and returns control to the developer, who fixes the cause and re-runs `/paf:review`:
+Any of these **stops the run** and returns control to the developer, who fixes the cause and re-runs `/paf:review`. Nothing is posted, except by a GitHub post that stops part-way (step 7 or 9):
 - a missing or non-numeric MR/PR number, or a non-numeric issue number (step 1);
 - a missing, signed-out or uncheckable `claude` CLI (step 1);
 - a working tree that is not clean (step 1) — nothing is changed;
@@ -282,6 +285,6 @@ Any of these **stops the run**, posts nothing, and returns control to the develo
 - no answer in the manual-test walkthrough (step 8) — the records the skill created are removed first;
 - a failed post (step 7 or 9).
 
-A failed pre-merge validation and failed test cases are not stops: they are posted as changes requested.
+A failed pre-merge validation and failed test cases are not stops: they are posted as findings.
 
 This skill never edits the code it reviews, never runs the project's auto-fix command, never commits or pushes, and never posts a formal approval.

@@ -12,6 +12,7 @@ installed beside `bash` (e.g. `/opt/homebrew/bin`), so prepending a stub dir to 
 ambient PATH could never prove the "CLI not installed" path.
 """
 
+import hashlib
 import json
 import os
 import shutil
@@ -50,6 +51,8 @@ for endpoint, (answer, answer_rc) in api_answers.items():
             with open(os.environ["PAF_STUB_LOG"]) as log:
                 seen = sum(1 for line in log if endpoint in json.loads(line)["argv"])
             answer = answer[min(seen, len(answer)) - 1]
+            if isinstance(answer_rc, list):
+                answer_rc = answer_rc[min(seen, len(answer_rc)) - 1]
         sys.stdout.write(answer)
         sys.exit(answer_rc)
 if sys.argv[1:3] == ["issue", "view"] and "PAF_STUB_VIEW_OUTPUT" in os.environ:
@@ -1588,9 +1591,9 @@ class CheckoutChangeRequestTests(ChangeRequestRunner, unittest.TestCase):
 
 
 class ListReviewThreadsTests(ChangeRequestRunner, unittest.TestCase):
-    def gh_page(self, threads, reviews=()):
+    def gh_page(self, threads, reviews=(), comments=()):
         return {"data": {"repository": {"pullRequest": {
-            "reviews": {"nodes": list(reviews)},
+            "reviews": {"nodes": list(reviews)}, "comments": {"nodes": list(comments)},
             "reviewThreads": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": threads}}}}}
 
     def test_github_threads_replies_state_and_reviews(self):
@@ -1603,19 +1606,30 @@ class ListReviewThreadsTests(ChangeRequestRunner, unittest.TestCase):
         ]
         reviews = [{"author": {"login": "rev"}, "state": "CHANGES_REQUESTED", "body": "Summary\nline"},
                    {"author": {"login": "rev"}, "state": "COMMENTED", "body": ""}]
-        pages = [self.gh_page(threads, reviews), self.gh_page([threads[0]], reviews)]
+        comments = [{"author": {"login": "rev"}, "body": "**[pre-merge]** Tests fail."}]
+        pages = [self.gh_page(threads, reviews, comments), self.gh_page([threads[0]], reviews, comments)]
         proc = self.run_mr_verb("gh", "list-review-threads", "7", answers={"graphql": [json.dumps(pages), 0]})
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(proc.stdout, (
             "--- Thread 1 — unresolved — a.py:3\n@rev:\n  Bug here.\n  $(id)\n@dev:\n  No, it is intended.\n"
             "--- Thread 2 — resolved — b.py:9\n@unknown:\n  Fixed?\n"
             "--- Thread 3 — unresolved — a.py:3\n@rev:\n  Bug here.\n  $(id)\n@dev:\n  No, it is intended.\n"
-            "--- Review by @rev (CHANGES_REQUESTED)\n  Summary\n  line\n"))
+            "--- Review by @rev (CHANGES_REQUESTED)\n  Summary\n  line\n"
+            "--- Comment by @rev\n  **[pre-merge]** Tests fail.\n"))
         argv = self.api_calls()[0]["argv"]
         self.assertEqual(argv[:4], ["api", "graphql", "--paginate", "--slurp"])
         self.assertIn("owner={owner}", argv)
         self.assertIn("name={repo}", argv)
         self.assertIn("number=7", argv)
+
+    def test_github_blank_plain_comments_are_skipped_and_a_page_without_comments_is_fine(self):
+        page = self.gh_page([], comments=[{"author": {"login": "rev"}, "body": "  \n"}])
+        bare = self.gh_page([])
+        del bare["data"]["repository"]["pullRequest"]["comments"]
+        proc = self.run_mr_verb("gh", "list-review-threads", "7",
+                                answers={"graphql": [json.dumps([page, bare]), 0]})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, "(none)\n")
 
     def test_nothing_earlier_prints_none(self):
         proc = self.run_mr_verb("gh", "list-review-threads", "7",
@@ -1689,15 +1703,20 @@ class ListReviewThreadsTests(ChangeRequestRunner, unittest.TestCase):
 
 
 class PostReviewTests(ChangeRequestRunner, unittest.TestCase):
-    """One review that requests changes: inline on added lines, the rest in the summary."""
+    """One thread per finding: inline on added lines or ranges, every other one its own
+    thread led by its location; no review state and no summary."""
 
+    FIX = "Off by one.\n\n```python\nfor i in range(n):\n```"
     FINDINGS = [
-        {"area": "bug", "severity": "error", "location": "a.py:3", "message": "Off by one."},
+        {"area": "bug", "severity": "error", "location": "a.py:3", "message": FIX},
         {"area": "bug", "severity": "warning", "location": "a.py:1", "message": "Unchanged line."},
         {"area": "security", "severity": "error", "message": "No location\nat all."},
         {"area": "conformance", "severity": "warning", "location": "new.py:1", "message": "New file."},
     ]
-    REFS = {"diff_refs": {"base_sha": "b" * 40, "start_sha": "s" * 40, "head_sha": "h" * 40}}
+    SHAS = {"base_sha": "b" * 40, "start_sha": "s" * 40, "head_sha": "h" * 40}
+    REFS = {"diff_refs": SHAS}
+    PULLS = "repos/{owner}/{repo}/pulls/7/comments"
+    ISSUES = "repos/{owner}/{repo}/issues/7/comments"
 
     def prepare(self, provider):
         self.use(provider)
@@ -1710,56 +1729,124 @@ class PostReviewTests(ChangeRequestRunner, unittest.TestCase):
         return self.vcs("post-review", "7", "--base", self.base,
                         stdin=json.dumps(self.FINDINGS if findings is None else findings))
 
-    def test_github_posts_one_request_changes_review(self):
+    def posts(self):
+        """(endpoint, payload) of every POST after the auth probe."""
+        return [(c["argv"][-3], json.loads(c["stdin"])) for c in self.api_calls() if "POST" in c["argv"]]
+
+    def gl_answers(self, *ids, refs=None, publish=("", 0)):
+        """The GitLab stub answers: the MR, one draft note per id, and the bulk publish."""
+        drafts = [json.dumps({"id": i}) for i in ids]
+        return {GL_MR: [json.dumps(self.REFS if refs is None else refs), 0],
+                f"{GL_MR}/draft_notes": [drafts if len(drafts) > 1 else drafts[0], 0],
+                f"{GL_MR}/draft_notes/bulk_publish": list(publish)}
+
+    def finding(self, location, message="m", area="bug"):
+        return {"area": area, "severity": "warning", "location": location, "message": message}
+
+    def test_github_posts_one_comment_per_finding_and_no_review(self):
         proc = self.post("gh")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(proc.stdout, "INLINE=2\nSUMMARY=2\n")
-        call = self.provider_call()
-        self.assertEqual(call["argv"], ["api", "--method", "POST", "-H", "Content-Type: application/json",
-                                        "repos/{owner}/{repo}/pulls/7/reviews", "--input", "-"])
-        payload = json.loads(call["stdin"])
-        self.assertEqual(payload["event"], "REQUEST_CHANGES")
-        self.assertEqual(payload["commit_id"], self.head)
-        self.assertEqual(payload["comments"], [
-            {"path": "a.py", "line": 3, "side": "RIGHT", "body": "**bug · error** — Off by one."},
-            {"path": "new.py", "line": 1, "side": "RIGHT", "body": "**conformance · warning** — New file."},
+        self.assertEqual(proc.stdout, "INLINE=2\nOTHER=2\n")
+        self.assertEqual(self.posts(), [
+            (self.PULLS, {"commit_id": self.head, "path": "a.py", "body": "**[bug]** " + self.FIX,
+                          "line": 3, "side": "RIGHT"}),
+            (self.PULLS, {"commit_id": self.head, "path": "a.py", "subject_type": "file",
+                          "body": "**[bug]** `a.py:1` — Unchanged line."}),
+            (self.ISSUES, {"body": "**[security]** No location\nat all."}),
+            (self.PULLS, {"commit_id": self.head, "path": "new.py", "body": "**[conformance]** New file.",
+                          "line": 1, "side": "RIGHT"}),
         ])
-        self.assertEqual(payload["body"], (
-            "PAF review — changes requested (4 findings).\n\n"
-            "### bug\n- **warning** `a.py:1` — Unchanged line.\n\n"
-            "### security\n- **error** — No location\n  at all."))
+        argv = json.dumps([c["argv"] for c in self.calls()])
+        self.assertNotIn("/reviews", argv)
+        self.assertNotIn("event", json.dumps(self.posts()))
 
-    def test_github_body_is_never_empty_when_everything_is_inline(self):
-        proc = self.post("gh", findings=self.FINDINGS[:1])
-        self.assertEqual(proc.stdout, "INLINE=1\nSUMMARY=0\n")
-        body = json.loads(self.provider_call()["stdin"])["body"]
-        self.assertEqual(body, "PAF review — changes requested (1 findings).\n\nAll findings are inline comments.")
+    def test_github_ranges_inline_only_when_every_line_is_added(self):
+        proc = self.post("gh", findings=[self.finding("a.py:3-4"), self.finding("a.py:2-3"),
+                                         self.finding("other.py:1"), self.finding("a.py:4-3")])
+        self.assertEqual(proc.stdout, "INLINE=1\nOTHER=3\n")
+        self.assertEqual(self.posts(), [
+            (self.PULLS, {"commit_id": self.head, "path": "a.py", "body": "**[bug]** m", "line": 4,
+                          "side": "RIGHT", "start_line": 3, "start_side": "RIGHT"}),
+            (self.PULLS, {"commit_id": self.head, "path": "a.py", "subject_type": "file",
+                          "body": "**[bug]** `a.py:2-3` — m"}),
+            (self.ISSUES, {"body": "**[bug]** `other.py:1` — m"}),
+            (self.PULLS, {"commit_id": self.head, "path": "a.py", "subject_type": "file",
+                          "body": "**[bug]** `a.py:4-3` — m"}),
+        ])
 
-    def test_gitlab_publishes_its_own_drafts_with_requested_changes(self):
-        proc = self.post("glab", answers={GL_MR: [json.dumps(self.REFS), 0],
-                                          f"{GL_MR}/draft_notes": [[json.dumps({"id": 31}), json.dumps({"id": 32})], 0],
-                                          f"{GL_MR}/draft_notes/bulk_publish": ["", 0]})
+    def test_a_single_line_range_is_a_single_line_comment(self):
+        proc = self.post("gh", findings=[self.finding("a.py:3-3")])
+        self.assertEqual(proc.stdout, "INLINE=1\nOTHER=0\n")
+        self.assertEqual(self.posts(), [(self.PULLS, {"commit_id": self.head, "path": "a.py",
+                                                      "body": "**[bug]** m", "line": 3, "side": "RIGHT"})])
+        self.fresh()
+        proc = self.post("glab", findings=[self.finding("a.py:3-3")], answers=self.gl_answers(31))
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(proc.stdout, "INLINE=2\nSUMMARY=2\n")
-        calls = self.api_calls()
-        self.assertEqual([c["argv"][-3] for c in calls[1:]],
-                         [f"{GL_MR}/draft_notes", f"{GL_MR}/draft_notes", f"{GL_MR}/draft_notes/bulk_publish"])
-        first = json.loads(calls[1]["stdin"])
-        self.assertEqual(first, {"note": "**bug · error** — Off by one.", "position": {
-            "base_sha": "b" * 40, "start_sha": "s" * 40, "head_sha": "h" * 40, "position_type": "text",
-            "old_path": "a.py", "new_path": "a.py", "new_line": 3}})
-        self.assertEqual(json.loads(calls[2]["stdin"])["position"]["old_path"], "new.py")
-        publish = json.loads(calls[3]["stdin"])
-        self.assertEqual(publish["reviewer_state"], "requested_changes")
-        self.assertEqual(publish["ids"], [31, 32])
-        self.assertTrue(publish["note"].startswith("PAF review — changes requested (4 findings)."))
-        self.assertNotIn("approve", json.dumps([c["argv"] for c in calls]).lower())
+        self.assertNotIn("line_range", self.posts()[0][1]["position"])
 
-    def test_gitlab_without_inline_findings_publishes_no_draft(self):
-        proc = self.post("glab", findings=self.FINDINGS[1:3],
-                         answers={GL_MR: [json.dumps({}), 0], f"{GL_MR}/draft_notes/bulk_publish": ["", 0]})
+    def test_a_deleted_file_gets_a_file_level_comment_under_its_old_path(self):
+        self.use("gh")
+        base = self.commit("base", **{"gone.py": "x\n"})
+        os.remove(os.path.join(self.repo, "gone.py"))
+        head = self.commit("delete")
+        self.stub_env["PAF_STUB_API_RESPONSES"] = "{}"
+        proc = self.vcs("post-review", "7", "--base", base, stdin=json.dumps([self.finding("gone.py:1")]))
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(json.loads(self.api_calls()[-1]["stdin"])["ids"], [])
+        self.assertEqual(self.posts(), [(self.PULLS, {"commit_id": head, "path": "gone.py", "subject_type": "file",
+                                                      "body": "**[bug]** `gone.py:1` — m"})])
+
+    def test_several_places_in_one_location_are_not_inline(self):
+        proc = self.post("gh", findings=[self.finding("a.py:3,4; new.py:1")])
+        self.assertEqual(proc.stdout, "INLINE=0\nOTHER=1\n")
+        self.assertEqual(self.posts(), [(self.ISSUES, {"body": "**[bug]** `a.py:3,4; new.py:1` — m"})])
+
+    def test_a_rejected_github_post_stops_and_names_what_went_up(self):
+        proc = self.post("gh", answers={self.PULLS: ["{}", 0], self.ISSUES: ["Too many requests", 22]})
+        self.assertFailed(proc, "posted on #7: #1 a.py:3, #2 a.py:1; not posted: #3, #4 new.py:1 (numbered")
+        self.assertIn("Too many requests", proc.stderr)
+        self.assertEqual(proc.stdout, "")
+        self.assertEqual([e for e, _ in self.posts()], [self.PULLS, self.PULLS, self.ISSUES])
+
+    def test_a_first_rejected_github_post_names_none_posted(self):
+        proc = self.post("gh", answers={self.PULLS: ["Unprocessable", 22]})
+        self.assertFailed(proc, "posted on #7: none; not posted: #1 a.py:3, #2 a.py:1, #3, #4 new.py:1 (numbered")
+        self.assertEqual(len(self.posts()), 1)
+
+    def test_gitlab_publishes_one_draft_per_finding_without_a_review_state(self):
+        proc = self.post("glab", answers=self.gl_answers(31, 32, 33, 34))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, "INLINE=2\nOTHER=2\n")
+        drafts = f"{GL_MR}/draft_notes"
+        self.assertEqual(self.posts(), [
+            (drafts, {"note": "**[bug]** " + self.FIX, "position": dict(
+                self.SHAS, position_type="text", old_path="a.py", new_path="a.py", new_line=3)}),
+            (drafts, {"note": "**[bug]** `a.py:1` — Unchanged line."}),
+            (drafts, {"note": "**[security]** No location\nat all."}),
+            (drafts, {"note": "**[conformance]** New file.", "position": dict(
+                self.SHAS, position_type="text", old_path="new.py", new_path="new.py", new_line=1)}),
+            (f"{GL_MR}/draft_notes/bulk_publish", {"ids": [31, 32, 33, 34]}),
+        ])
+        self.assertNotIn("approve", json.dumps([c["argv"] for c in self.calls()]).lower())
+
+    def test_gitlab_range_carries_a_line_range(self):
+        proc = self.post("glab", findings=[self.finding("a.py:3-4")], answers=self.gl_answers(31))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        sha = hashlib.sha1(b"a.py").hexdigest()
+        self.assertEqual(self.posts()[0][1]["position"], dict(
+            self.SHAS, position_type="text", old_path="a.py", new_path="a.py", new_line=4,
+            line_range={"start": {"line_code": f"{sha}_0_3", "type": "new"},
+                        "end": {"line_code": f"{sha}_0_4", "type": "new"}}))
+
+    def test_gitlab_partial_range_is_a_position_less_note(self):
+        proc = self.post("glab", findings=[self.finding("a.py:2-3")], answers=self.gl_answers(31))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.posts()[0][1], {"note": "**[bug]** `a.py:2-3` — m"})
+
+    def test_gitlab_without_inline_findings_needs_no_diff_refs(self):
+        proc = self.post("glab", findings=self.FINDINGS[1:3], answers=self.gl_answers(31, 32, refs={}))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, "INLINE=0\nOTHER=2\n")
+        self.assertEqual(self.posts()[-1][1], {"ids": [31, 32]})
 
     def test_bad_findings_post_nothing(self):
         for findings in ([], {"area": "x"}, [{"area": "bug", "severity": "error"}],
@@ -1771,24 +1858,34 @@ class PostReviewTests(ChangeRequestRunner, unittest.TestCase):
                 self.assertFailed(proc, "expected a non-empty JSON list of findings")
                 self.assertEqual([c for c in self.calls() if c["argv"][:2] != ["auth", "status"]], [])
 
-    def test_a_rejected_review_keeps_its_status_and_shows_the_response(self):
-        proc = self.post("gh", answers={"repos/{owner}/{repo}/pulls/7/reviews": ["Unprocessable", 22]})
-        self.assertFailed(proc, "Unprocessable", code=22)
-        self.assertEqual(proc.stdout, "")
-
     def test_a_rejected_draft_never_publishes(self):
         proc = self.post("glab", answers={GL_MR: [json.dumps(self.REFS), 0],
                                           f"{GL_MR}/draft_notes": ["rejected", 1]})
         self.assertFailed(proc, "nothing was published")
         self.assertNotIn(f"{GL_MR}/draft_notes/bulk_publish", json.dumps([c["argv"] for c in self.calls()]))
 
+    def test_a_draft_rejected_after_some_were_created_never_publishes(self):
+        answers = self.gl_answers(31)
+        answers[f"{GL_MR}/draft_notes"] = [[json.dumps({"id": 31}), "rejected"], [0, 1]]
+        proc = self.post("glab", answers=answers)
+        self.assertFailed(proc, "rejected after 1 were created")
+        self.assertEqual(proc.stdout, "")
+        self.assertNotIn(f"{GL_MR}/draft_notes/bulk_publish", json.dumps([c["argv"] for c in self.calls()]))
+
+    def test_a_bare_path_is_a_file_level_comment_when_its_file_is_in_the_change(self):
+        proc = self.post("gh", findings=[self.finding("a.py"), self.finding("other.py")])
+        self.assertEqual(proc.stdout, "INLINE=0\nOTHER=2\n")
+        self.assertEqual(self.posts(), [
+            (self.PULLS, {"commit_id": self.head, "path": "a.py", "subject_type": "file",
+                          "body": "**[bug]** `a.py` — m"}),
+            (self.ISSUES, {"body": "**[bug]** `other.py` — m"}),
+        ])
+
     def test_a_failed_bulk_publish_keeps_its_status_and_reports_no_counts(self):
-        proc = self.post("glab", answers={GL_MR: [json.dumps(self.REFS), 0],
-                                          f"{GL_MR}/draft_notes": [json.dumps({"id": 31}), 0],
-                                          f"{GL_MR}/draft_notes/bulk_publish": ["publish refused", 5]})
+        proc = self.post("glab", answers=self.gl_answers(31, publish=("publish refused", 5)))
         self.assertFailed(proc, "publish refused", code=5)
         self.assertNotIn("INLINE=", proc.stdout)
-        self.assertNotIn("SUMMARY=", proc.stdout)
+        self.assertNotIn("OTHER=", proc.stdout)
 
     def test_an_unreadable_draft_id_never_publishes(self):
         proc = self.post("glab", answers={GL_MR: [json.dumps(self.REFS), 0],
@@ -1798,8 +1895,8 @@ class PostReviewTests(ChangeRequestRunner, unittest.TestCase):
 
     def test_a_dot_slash_location_is_inline(self):
         proc = self.post("gh", findings=[dict(self.FINDINGS[0], location="./a.py:3")])
-        self.assertEqual(proc.stdout, "INLINE=1\nSUMMARY=0\n")
-        self.assertEqual(json.loads(self.provider_call()["stdin"])["comments"][0]["path"], "a.py")
+        self.assertEqual(proc.stdout, "INLINE=1\nOTHER=0\n")
+        self.assertEqual(self.posts()[0][1]["path"], "a.py")
 
     def test_a_renamed_file_is_positioned_with_both_paths(self):
         self.use("glab")
@@ -1807,13 +1904,11 @@ class PostReviewTests(ChangeRequestRunner, unittest.TestCase):
         base = self.commit("base", **{"a.py": text})
         self.git("mv", "a.py", "b.py")
         self.commit("rename", **{"b.py": text + "extra\n"})
-        self.stub_env["PAF_STUB_API_RESPONSES"] = json.dumps({
-            GL_MR: [json.dumps(self.REFS), 0], f"{GL_MR}/draft_notes": [json.dumps({"id": 31}), 0],
-            f"{GL_MR}/draft_notes/bulk_publish": ["", 0]})
+        self.stub_env["PAF_STUB_API_RESPONSES"] = json.dumps(self.gl_answers(31))
         proc = self.vcs("post-review", "7", "--base", base,
                         stdin=json.dumps([dict(self.FINDINGS[0], location="b.py:11")]))
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        position = json.loads(self.api_calls()[1]["stdin"])["position"]
+        position = self.posts()[0][1]["position"]
         self.assertEqual((position["old_path"], position["new_path"], position["new_line"]), ("a.py", "b.py", 11))
 
     def test_paths_with_a_space_or_non_ascii_letters_are_inline_but_deleted_lines_are_not(self):
@@ -1822,14 +1917,16 @@ class PostReviewTests(ChangeRequestRunner, unittest.TestCase):
         self.commit("change", **{"a.py": "one\ntwo\nthree\n", "del.py": "a\nc\n",
                                  "new file.py": "x\n", "café.py": "y\n"})
         locations = ["new file.py:1", "café.py:1", "a.py:3", "del.py:2", "other.py:3", "a.py:1"]
-        findings = [{"area": "bug", "severity": "warning", "location": loc, "message": "m"} for loc in locations]
         self.stub_env["PAF_STUB_API_RESPONSES"] = "{}"
-        proc = self.vcs("post-review", "7", "--base", base, stdin=json.dumps(findings))
+        proc = self.vcs("post-review", "7", "--base", base,
+                        stdin=json.dumps([self.finding(loc) for loc in locations]))
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(proc.stdout, "INLINE=3\nSUMMARY=3\n")
-        payload = json.loads(self.provider_call()["stdin"])
-        self.assertEqual([(c["path"], c["line"]) for c in payload["comments"]],
+        self.assertEqual(proc.stdout, "INLINE=3\nOTHER=3\n")
+        posts = [p for _, p in self.posts()]
+        self.assertEqual([(p["path"], p["line"]) for p in posts if "line" in p],
                          [("new file.py", 1), ("café.py", 1), ("a.py", 3)])
+        # del.py and a.py are in the diff (file-level); other.py is not (a plain PR comment).
+        self.assertEqual([p.get("path") for p in posts if "line" not in p], ["del.py", None, "a.py"])
 
     def test_argument_errors_call_no_provider(self):
         self.use("gh")
