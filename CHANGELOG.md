@@ -5,6 +5,20 @@ All notable changes to PAF are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.45.0] - 2026-12-17
+
+### Added
+
+- New helper skill `/paf:report-paf-problem [description]` files a PAF bug or suggestion as an
+  issue in the PAF repository on GitHub, straight from the project and session where you hit it,
+  drafting the report from the conversation without asking anything (#202).
+
+### Changed
+
+- `/paf:review` posts each kept finding as its own comment thread, inline on the changed line or
+  range where it has one, instead of one review that requests changes; no review state or summary
+  comment is posted. On GitHub, re-runs also read plain PR comments and their replies (#201).
+
 ## [0.44.0] - 2026-12-16
 
 ### Added
