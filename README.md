@@ -33,6 +33,7 @@ This installs the skills, agents, and hook into your Claude Code config (`~/.cla
 - `/paf:clean-up` — after the MR/PR is merged: switch to the base branch, pull it, and delete the feature branch
 - `/paf:create-epic` — turn a discussed topic that spans a whole feature into an epic listing the future issues (a group epic on GitLab, an issue on GitHub)
 - `/paf:create-issues-from-epic <epic-number>` — create every issue an epic lists, in its order, and attach each one to the epic (a child issue on GitLab, a sub-issue on GitHub)
+- `/paf:report-paf-problem [description]` — report a bug in PAF, or a suggestion for it, to the PAF repository on GitHub, straight from the conversation and without any details of your own project
 - `/paf:review <mr-number> [issue-number]` — review an MR/PR with the PAF review agents, against its issue and its earlier review threads, and post each finding you keep as its own comment thread — or, when none are kept, run the pre-merge validation and a guided manual-test walkthrough before a success comment
 - `/paf:upgrade-issue-to-paf <issue-number>` — bring an existing issue (for example a hand-written one) up to PAF quality by appending PAF content after the author's untouched description
 

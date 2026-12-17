@@ -37,8 +37,9 @@
 #   paf-vcs list-review-threads <n>
 #   paf-vcs post-review <n> --base <commit>                    (findings JSON on stdin)
 #   paf-vcs comment-change-request <n>                         (message on stdin)
+#   paf-vcs report-paf-problem --type bug|suggestion --title <t>  (body on stdin)
 #
-# `create-issue`, `create-change-request` and `create-epic` print
+# `create-issue`, `create-change-request`, `create-epic` and `report-paf-problem` print
 # machine-parseable `NUMBER=<n>` / `URL=<url>` lines, a `---` separator, then
 # the raw provider output — for a GitLab merge request or epic, its URL only,
 # since the API response echoes the whole description. Every other verb passes
@@ -85,8 +86,21 @@
 # publishes only the drafts this run created, together. It prints `INLINE=<n>`
 # and `OTHER=<n>`. `comment-change-request` posts
 # one comment on the MR/PR and prints `COMMENTED=<n>`.
+#
+# `report-paf-problem` is the one verb that ignores the origin remote (it needs
+# no git repository at all): it posts a new issue to the PAF repository fixed in
+# PAF_REPORT_REPO below, through `gh`, which must be installed and authenticated.
+# The title is prefixed `Bug: ` or `Suggestion: ` and no label is ever set. The
+# body is followed by a blank line and `PAF version: <v>`, read from the
+# installed VERSION file under `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/paf/` (as the
+# installer writes it), or `unknown (no installed VERSION file)` when it is
+# missing or empty.
 
 set -euo pipefail
+
+# The PAF repository that `report-paf-problem` posts to, in gh's HOST/OWNER/REPO
+# form so a GH_HOST setting cannot redirect it.
+PAF_REPORT_REPO="github.com/PeterAugustinak/agentic-factory"
 
 err() {
   printf 'Error: %s\n' "$*" >&2
@@ -1135,7 +1149,41 @@ cmd_comment_change_request() {
   printf 'COMMENTED=%s\n' "$n"
 }
 
-VERBS="provider, auth-status, create-issue, view-issue, comment-issue, edit-issue, list-labels, create-change-request, check-epic, create-epic, view-epic, add-to-epic, view-change-request, checkout-change-request, list-review-threads, post-review, comment-change-request"
+cmd_report_paf_problem() {
+  local type="" title="" prefix
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --type) [ $# -ge 2 ] || err "report-paf-problem: --type requires a value"; type="$2"; shift 2 ;;
+      --title) [ $# -ge 2 ] || err "report-paf-problem: --title requires a value"; title="$2"; shift 2 ;;
+      *) err "report-paf-problem: unknown flag '$1'" ;;
+    esac
+  done
+  case "$type" in
+    bug) prefix="Bug" ;;
+    suggestion) prefix="Suggestion" ;;
+    *) err "report-paf-problem: --type must be 'bug' or 'suggestion'" ;;
+  esac
+  [ -n "$title" ] || err "report-paf-problem: --title is required"
+  local body
+  body="$(read_stdin report-paf-problem)"
+  [ -n "$body" ] || err "report-paf-problem: the body on stdin is empty"
+
+  local version_file version=""
+  version_file="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/paf/VERSION"
+  if [ -f "$version_file" ] && [ -r "$version_file" ]; then
+    version="$(<"$version_file")"
+    version="${version//[[:space:]]/}"
+  fi
+  [ -n "$version" ] || version="unknown (no installed VERSION file)"
+
+  require_cli gh
+  local output rc=0
+  output="$(printf '%s\n\nPAF version: %s\n' "$body" "$version" \
+    | gh issue create -R "$PAF_REPORT_REPO" --title "${prefix}: ${title}" --body-file - 2>&1)" || rc=$?
+  finish_create "$rc" "$output"
+}
+
+VERBS="provider, auth-status, create-issue, view-issue, comment-issue, edit-issue, list-labels, create-change-request, check-epic, create-epic, view-epic, add-to-epic, view-change-request, checkout-change-request, list-review-threads, post-review, comment-change-request, report-paf-problem"
 
 usage() {
   err "usage: paf-vcs <verb> [args...] — verbs: ${VERBS}"
@@ -1163,6 +1211,7 @@ main() {
     list-review-threads) cmd_list_review_threads "$@" ;;
     post-review) cmd_post_review "$@" ;;
     comment-change-request) cmd_comment_change_request "$@" ;;
+    report-paf-problem) cmd_report_paf_problem "$@" ;;
     *) err "unknown verb '$verb' — verbs: ${VERBS}" ;;
   esac
 }

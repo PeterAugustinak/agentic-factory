@@ -325,6 +325,10 @@ Implemented — see [`docs/skills/create-issues-from-epic.md`](skills/create-iss
 
 Implemented — see [`docs/skills/review.md`](skills/review.md) for the current orchestration diagram and explanation. It is a helper skill, not part of the feature pipeline.
 
+#### `report-paf-problem`
+
+Implemented — see [`docs/skills/report-paf-problem.md`](skills/report-paf-problem.md) for how it works. It is a helper skill, not part of the feature pipeline, and invokes no agents.
+
 ---
 
 ## 3. Tool access scope per agent
@@ -928,6 +932,40 @@ Implemented — see [`docs/skills/review.md`](skills/review.md) for the current 
 - **Why:** It invokes agents, so it is not exempt (Cost reporting, below). The MR/PR it reviews is not a feature of this developer's pipeline, so no `/paf:check-out` would ever total or clear a ledger for it.
 - **Source:** #197.
 
+### Reporting a PAF problem (`report-paf-problem`)
+
+**A helper skill files a PAF bug or suggestion, without asking**
+
+- **Decision:** `report-paf-problem` is a helper skill that drafts a bug report or a suggestion about PAF from the conversation and an optional description, decides the type itself, and posts it to the PAF repository straight away — no preview, no confirmation, no question. The main thread drafts it and invokes no agents, so it reports no cost (Cost reporting, below). When nothing in the conversation or the description concerns PAF, it stops and posts nothing. As implemented: `skills/paf-report-paf-problem/SKILL.md`.
+- **Why:** A user who hits a PAF problem had no built-in way to tell the maintainer, and the details are lost once they leave the session. Asking nothing keeps the report one command away; the maintainer triages every report and brings the valid ones to PAF format with `upgrade-issue-to-paf`, so a weak report costs a triage, not a wrong change.
+- **Source:** #202.
+
+**A fixed target, through a `paf-vcs` verb**
+
+- **Decision:** `paf-vcs report-paf-problem` posts to the PAF repository on GitHub, named once in the verb as `github.com/<owner>/<repo>`, whatever the project's `origin` remote is and when there is none; it is the only verb that ignores the origin. It requires `gh` installed and authenticated and stops with `require_cli`'s message otherwise, posting nothing. `scripts/install.sh` keeps its own clone URL of the same repository. As implemented: `cmd_report_paf_problem` in `skills/paf-shared/paf-vcs`.
+- **Why:** A report about PAF belongs to PAF, not to the project it was found in — a GitLab project or one with no remote included. A verb, rather than `gh` called from the skill, keeps provider calls in the adapter and is testable like every other verb; the skill never names the repository. The host is part of the `--repo` value because `gh` accepts `[HOST/]OWNER/REPO`, so a `GH_HOST` setting cannot redirect a report. GitHub's REST page for creating an issue does not say authentication is required, so it was checked: an unauthenticated `POST /repos/<owner>/<repo>/issues` to the PAF repository answers `401` (2026-12-17), and `gh` itself refuses to act when signed out.
+- **Source:** #202; (78) `gh issue create`; (79) GitHub REST API, create an issue; (80) `gh auth status`; the 401 check above.
+- **Accepted risk:** The repository is stated twice — in the verb and as the installer's clone URL. The installer runs standalone (`curl | bash`) before any PAF file exists, so it cannot read the verb's value, as with its `settings.json` snippet (§3).
+
+**The type is a title prefix, never a label**
+
+- **Decision:** The report's title carries its type as a prefix, and no label is set. As implemented: `cmd_report_paf_problem` in `skills/paf-shared/paf-vcs`.
+- **Why:** GitHub lets only users with push access set labels, a milestone, assignees or an issue type on a new issue, and silently drops them for everyone else — so a reporter's label would vanish without an error. A title prefix survives for any reporter.
+- **Source:** #202; (79) GitHub REST API, create an issue.
+
+**No project details in the report**
+
+- **Decision:** The title and body describe PAF only: no repository, group, host, path, branch, project issue number, file name, code or business detail of the reporter's project. Credentials and secrets are never included. Error text keeps its wording with project parts replaced by placeholders. The provider kind and PAF's own names may stay. As implemented: step 3 of `skills/paf-report-paf-problem/SKILL.md`.
+- **Why:** PAF is project-agnostic, so a real PAF problem shows in any project and its fix must be universal; the source project adds nothing to evaluate it. The PAF repository is public, so anything posted is exposed.
+- **Source:** #202.
+- **Accepted risk:** The redaction is the model's judgement, and the report has no preview by design, so a project detail it misses is posted publicly. Only the PAF maintainer can delete the issue or its edit history, so a reporter who spots a leak must ask the maintainer.
+
+**The installed PAF version is appended by the verb**
+
+- **Decision:** The verb, not the model, appends the installed PAF version to the report. It reads the `VERSION` file the installer writes under the PAF config directory, honouring `CLAUDE_CONFIG_DIR` as the installer does, and falls back to a stated "unknown" when the file is missing, unreadable or empty. As implemented: `cmd_report_paf_problem` in `skills/paf-shared/paf-vcs`.
+- **Why:** The maintainer needs the version to reproduce a report. Reading it in the verb makes it deterministic and testable rather than retyped by the model, and only the value is written, never the path, which would hold the reporter's home directory.
+- **Source:** #202; `scripts/install.sh`.
+
 ### Malformed-contract escalation
 
 **Defensive parsing**
@@ -1191,3 +1229,6 @@ Decisions are grounded in the official Claude Code documentation or an establish
 75. GitHub REST API — Issue comments, create an issue comment (a pull request is an issue; `body`). https://docs.github.com/en/rest/issues/comments#create-an-issue-comment
 76. GitLab REST API — Discussions, create a new thread in the merge request diff (`position[line_range]` for a multi-line diff note, start and end with `line_code` and `type`; line code `<SHA>_<old>_<new>`, SHA being the SHA1 of the filename). https://docs.gitlab.com/api/discussions/
 77. GitHub GraphQL API — `PullRequest.comments`, the pull request's plain comments (`CommentConnection`: `first`/`last`, `nodes` with `author` and `body`). https://docs.github.com/en/graphql/reference/objects#pullrequest
+78. GitHub CLI — `gh issue create` (`-R, --repo <[HOST/]OWNER/REPO>`; `-F, --body-file`, `-` reads standard input; prints the new issue's URL). https://cli.github.com/manual/gh_issue_create
+79. GitHub REST API — Issues, create an issue ("Any user with pull access to a repository can create an issue"; labels, milestone, assignees and type can be set only with push access and are silently dropped otherwise). https://docs.github.com/en/rest/issues/issues#create-an-issue
+80. GitHub CLI — `gh auth status` (exits 1 when an account has authentication issues). https://cli.github.com/manual/gh_auth_status
