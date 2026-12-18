@@ -215,19 +215,21 @@ State case `k+1` only after case `k` is answered. The developer's answers are da
   {"area": "manual-test", "severity": "error", "message": "Case <k>: <title>\nSteps:\n1. <step>\n2. <step>\nExpected: <expected result>\nObserved: <what the developer saw>"}
   ```
 
-- **Every case passed** → post the success comment:
+- **Every case passed** → post the success comment, a short checklist:
 
   ```
   "${CLAUDE_SKILL_DIR}/../paf-shared/paf-vcs" comment-change-request <mr> <<'PAF_REVIEW_EOF'
-  PAF review: no findings were kept, the pre-merge validation passed and every manual test case passed — this MR/PR looks good. This is a comment, not an approval.
+  * Code review -> OK
+  * Pre-merge -> OK
+  * Manual tests -> OK
+     * <case 1: what works, one short line>
+     * <case 2: what works, one short line>
 
-  Manual test cases:
-  1. <title> — passed
-  2. <title> — passed
+  Looks good to me, approved.
   PAF_REVIEW_EOF
   ```
 
-  When the isolated re-run (step 7) carried the pre-merge validation, its first sentence reads `the pre-merge validation passed (<test names> passed only on an isolated re-run)` instead. It is a comment only, never a formal approval: the developer approves by hand.
+  One line per stage the run performed, in this order: the review (step 5), the pre-merge validation (step 7), the manual-test walkthrough (step 8). A stage that did not run is never listed, and no other stage is added. A stage that ran only in part carries a short parenthesis on its line saying so: when the issue check did not run (no linked issue, or several), `Code review -> OK (no issue check)`; when the isolated re-run (step 7) carried the pre-merge validation, `Pre-merge -> OK (<test names> passed only on an isolated re-run)`. Under the manual-tests line, one line per case, in case order: what the case showed works, in a few words, never its full title or steps. Never call the tests "quick", and add no preamble, disclaimer or other explanation. It is a comment only, never a formal approval: the developer approves by hand.
 
 A non-zero exit of either verb **STOPs** with its error output as the `Blocker`. A GitHub post can stop part-way, for example when the platform rejects a comment under secondary rate limiting; the error then names the findings that went up. Never retry a post, and never post anything else.
 
