@@ -5,6 +5,17 @@ All notable changes to PAF are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.46.0] - 2026-12-18
+
+### Changed
+
+- `/paf:review` now merges findings that several reviewers raise on the same location with the same
+  fix into one entry before you pick: it keeps one message and the higher severity and lists every
+  area that raised it, so you see one item and one thread is posted (#207).
+- When a `/paf:review` run ends clean, the success comment is now a short checklist: one
+  "<stage> -> OK" line per stage it ran, one short outcome line per passed manual test case, and
+  a closing "Looks good to me, approved." (#208).
+
 ## [0.45.1] - 2026-12-17
 
 ### Fixed
