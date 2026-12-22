@@ -37,9 +37,10 @@ from `git diff --name-only`, so such an edit on an otherwise-unchanged path does
 not either.
 
 The record lives under the user's ~/.claude namespace, never in the project,
-keyed by a hash of the repository root (`git rev-parse --show-toplevel`) and the
-issue number. `record` overwrites (a re-run of implement-issue supersedes it); `clear`
-removes it when the feature ships, alongside the cost ledger.
+keyed by the shared repository (`paf_state.py`), so a run in another worktree finds
+it, and the issue number. `record` overwrites (a re-run of implement-issue
+supersedes it); `clear` removes it when the feature ships, alongside the cost
+ledger.
 
 Usage:
   paf-fingerprint.py record --issue <n> --base <ref>
@@ -56,6 +57,10 @@ import stat
 import subprocess
 import sys
 from pathlib import Path
+
+# Keeps paf_state importable under `-P` / PYTHONSAFEPATH too.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from paf_state import StateKeyError, state_key
 
 FINGERPRINT_ROOT = Path.home() / ".claude" / "paf" / "fingerprints"
 SHA_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
@@ -85,10 +90,8 @@ def repo_root() -> str:
     return _git(None, "rev-parse", "--show-toplevel").strip()
 
 
-def record_path(root: str, issue: str) -> Path:
-    # A hash, not a path-to-dashes slug: distinct roots must never share a record.
-    key = hashlib.sha256(os.fsencode(root)).hexdigest()[:16]
-    return FINGERPRINT_ROOT / key / f"{issue}.json"
+def record_path(issue: str) -> Path:
+    return FINGERPRINT_ROOT / state_key() / f"{issue}.json"
 
 
 def _sha256_file(path: str) -> str:
@@ -132,9 +135,9 @@ def cmd_record(args) -> None:
         base_sha = _git(root, "rev-parse", "--verify", "--end-of-options",
                         f"{args.base}^{{commit}}").strip()
         paths = fingerprint(root, base_sha)
-    except FingerprintError as exc:
+        path = record_path(args.issue)
+    except (FingerprintError, StateKeyError) as exc:
         sys.exit(f"ERROR: fingerprint not recorded: {exc}")
-    path = record_path(root, args.issue)
     path.parent.mkdir(parents=True, exist_ok=True)
     # Write-then-rename so a concurrent or interrupted run never leaves a
     # half-written record that a later `check` would have to treat as unreadable.
@@ -154,7 +157,7 @@ def _evaluate(issue: str):
     """Return (skip, reason); skip is True only on an exact fingerprint match."""
     try:
         root = repo_root()
-        path = record_path(root, issue)
+        path = record_path(issue)
         if not path.exists():
             return False, "no hand-off fingerprint recorded for this feature"
         try:
@@ -166,7 +169,7 @@ def _evaluate(issue: str):
                 and isinstance(recorded, dict)):
             return False, "hand-off fingerprint unreadable: malformed record"
         current = fingerprint(root, base_sha)
-    except FingerprintError as exc:
+    except (FingerprintError, StateKeyError) as exc:
         return False, f"could not recompute the fingerprint: {exc}"
     if current == recorded:
         return True, "branch content is identical to the implement-issue hand-off"
@@ -184,10 +187,10 @@ def cmd_check(args) -> None:
 def cmd_clear(args) -> None:
     _validate_issue(args.issue)
     try:
-        root = repo_root()
-    except FingerprintError as exc:
+        path = record_path(args.issue)
+    except StateKeyError as exc:
         sys.exit(f"ERROR: {exc}")
-    record_path(root, args.issue).unlink(missing_ok=True)
+    path.unlink(missing_ok=True)
     print(f"Hand-off fingerprint for issue {args.issue} cleared.")
 
 

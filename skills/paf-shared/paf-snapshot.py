@@ -22,8 +22,7 @@ alternate, and git may prune an object there that only the snapshot still uses (
 git-clone `--shared` warning). The snapshot then cannot be read: `write-input` fails,
 and the caller skips the suggestions.
 
-Layout, keyed by a hash of the repository root (`git rev-parse --show-toplevel`,
-the same key `paf-fingerprint.py` and `paf-review-input.py` use) and the issue:
+Layout, keyed by the shared repository (`paf_state.py`) and the issue:
 
   ~/.claude/paf/snapshots/<key>/<issue>/tree      the hand-off tree's object id
   ~/.claude/paf/snapshots/<key>/<issue>/objects/  the objects the snapshot added
@@ -44,7 +43,6 @@ Usage:
 """
 
 import argparse
-import hashlib
 import os
 import re
 import shutil
@@ -52,6 +50,10 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+# Keeps paf_state importable under `-P` / PYTHONSAFEPATH too.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from paf_state import StateKeyError, state_key
 
 SNAPSHOT_ROOT = Path.home() / ".claude" / "paf" / "snapshots"
 # The hook's `review_input_dir()` names this same folder; the two must agree.
@@ -95,17 +97,12 @@ def repo_root() -> str:
     return os.fsdecode(_git(None, "rev-parse", "--show-toplevel").strip())
 
 
-def _key(root: str) -> str:
-    # A hash, not a path-to-dashes slug: distinct roots must never share a snapshot.
-    return hashlib.sha256(os.fsencode(root)).hexdigest()[:16]
+def snapshot_dir(issue: str) -> Path:
+    return SNAPSHOT_ROOT / state_key() / issue
 
 
-def snapshot_dir(root: str, issue: str) -> Path:
-    return SNAPSHOT_ROOT / _key(root) / issue
-
-
-def input_path(root: str, issue: str) -> Path:
-    return INPUT_ROOT / _key(root) / f"{issue}-conventions.md"
+def input_path(issue: str) -> Path:
+    return INPUT_ROOT / state_key() / f"{issue}-conventions.md"
 
 
 def _object_env(root: str, objects_dir: Path, index=None) -> dict:
@@ -138,7 +135,7 @@ def _rmdir_if_empty(path: Path) -> None:
 def cmd_save(args) -> None:
     _validate_issue(args.issue)
     root = repo_root()
-    final = snapshot_dir(root, args.issue)
+    final = snapshot_dir(args.issue)
     final.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=".tmp-", dir=final.parent))
     try:
@@ -165,10 +162,10 @@ def cmd_write_input(args) -> None:
     _validate_issue(args.issue)
     root = repo_root()
     rel = _instructions_rel(root, args.instructions)
-    path = input_path(root, args.issue)
+    path = input_path(args.issue)
     # A leftover never outlives this call: on `none` or a failure there is no file.
     path.unlink(missing_ok=True)
-    snap = snapshot_dir(root, args.issue)
+    snap = snapshot_dir(args.issue)
     if not (snap / "tree").exists():
         print("CONVENTION_INPUT=none")
         return
@@ -205,7 +202,7 @@ def cmd_write_input(args) -> None:
 
 def cmd_clear_input(args) -> None:
     _validate_issue(args.issue)
-    path = input_path(repo_root(), args.issue)
+    path = input_path(args.issue)
     path.unlink(missing_ok=True)
     _rmdir_if_empty(path.parent)  # only when no other file remains
     print(f"Convention input for issue {args.issue} cleared.")
@@ -213,7 +210,7 @@ def cmd_clear_input(args) -> None:
 
 def cmd_clear(args) -> None:
     _validate_issue(args.issue)
-    snap = snapshot_dir(repo_root(), args.issue)
+    snap = snapshot_dir(args.issue)
     shutil.rmtree(snap, ignore_errors=True)
     if snap.exists():
         raise SnapshotError(f"cannot remove {snap}")
@@ -245,7 +242,7 @@ def main() -> None:
     args = parser.parse_args()
     try:
         args.func(args)
-    except (SnapshotError, OSError) as exc:
+    except (SnapshotError, StateKeyError, OSError) as exc:
         noun = "convention input" if args.command in ("write-input", "clear-input") else "snapshot"
         sys.exit(f"ERROR: {noun} not {args.action}: {exc}")
 

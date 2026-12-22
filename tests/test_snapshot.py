@@ -71,14 +71,14 @@ class SnapshotTests(unittest.TestCase):
         return subprocess.run([sys.executable, str(script), *args], cwd=cwd or self.repo,
                               env=self.env, input=stdin, capture_output=True)
 
-    def key(self, root=None):
-        return hashlib.sha256(os.fsencode(str(root or self.repo))).hexdigest()[:16]
+    def key(self):
+        return hashlib.sha256(os.fsencode(str(self.repo))).hexdigest()[:16]
 
-    def snapshot_dir(self, root=None):
-        return self.home / ".claude" / "paf" / "snapshots" / self.key(root) / ISSUE
+    def snapshot_dir(self):
+        return self.home / ".claude" / "paf" / "snapshots" / self.key() / ISSUE
 
-    def input_file(self, root=None):
-        return (self.home / ".claude" / "paf" / "review-input" / self.key(root)
+    def input_file(self):
+        return (self.home / ".claude" / "paf" / "review-input" / self.key()
                 / f"{ISSUE}-conventions.md")
 
     def save(self, cwd=None):
@@ -135,6 +135,16 @@ class SnapshotTests(unittest.TestCase):
         proc = self.run_helper("save", "--issue", ISSUE, cwd=outside)
         self.assertEqual(proc.returncode, 1)
         self.assertIn(b"ERROR: snapshot not saved", proc.stderr)
+
+    def test_clear_commands_outside_a_repository_fail(self):
+        outside = Path(self._tmp.name) / "plain"
+        outside.mkdir()
+        for command, noun in (("clear", "snapshot"), ("clear-input", "convention input")):
+            with self.subTest(command=command):
+                proc = self.run_helper(command, "--issue", ISSUE, cwd=outside)
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn(f"ERROR: {noun} not".encode(), proc.stderr)
+                self.assertNotIn(b"Traceback", proc.stderr)
 
     def test_invalid_issue_is_rejected(self):
         for command in (["save"], ["clear"], ["clear-input"],
@@ -235,18 +245,39 @@ class SnapshotTests(unittest.TestCase):
             (snap / "objects").mkdir()
         self.assert_unreadable_snapshot_fails(drop_objects)
 
-    def test_linked_worktree_is_keyed_by_its_own_root(self):
+    def add_worktree(self):
+        """Commit the implementation and check it out in a linked worktree too."""
         self.git("add", "-A")
         self.git("commit", "-q", "-m", "impl")
         wt = Path(self._tmp.name).resolve() / "wt"
         self.git("worktree", "add", "-q", "-b", "feature/131-y", str(wt))
+        return wt
+
+    def test_worktree_snapshot_is_used_and_cleared_in_the_main_checkout(self):
+        wt = self.add_worktree()
+        self.write("app.py", "worktree hand-off\n", root=wt)
         self.save(cwd=wt)
-        self.assertTrue((self.snapshot_dir(wt) / "tree").exists())
+        self.assertTrue((self.snapshot_dir() / "tree").exists())
+        self.write("app.py", "main checkout edit\n")
+        path = self.write_input()
+        self.assertEqual(Path(path), self.input_file())
+        content = Path(path).read_text()
+        self.assertIn("-worktree hand-off", content)
+        self.assertIn("+main checkout edit", content)
+        self.assertEqual(self.run_helper("clear", "--issue", ISSUE).returncode, 0)
         self.assertFalse(self.snapshot_dir().exists())
+
+    def test_write_input_reads_the_worktree_it_runs_in(self):
+        wt = self.add_worktree()
+        self.save()
         self.write("app.py", "worktree edit\n", root=wt)
-        path = self.write_input(cwd=wt)
-        self.assertEqual(Path(path), self.input_file(wt))
-        self.assertIn("+worktree edit", Path(path).read_text())
+        path = Path(self.write_input(cwd=wt))
+        self.assertEqual(path, self.input_file())
+        content = path.read_text()
+        self.assertIn("+worktree edit", content)
+        self.assertIn(f"Project instructions: {wt / 'CLAUDE.md'}", content)
+        self.assertEqual(self.run_helper("clear-input", "--issue", ISSUE).returncode, 0)
+        self.assertFalse(self.input_file().exists())
 
     # --- clear and clear-input ------------------------------------------------------
 
