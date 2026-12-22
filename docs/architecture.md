@@ -217,7 +217,7 @@ A record contains no step-by-step flow, no output format, and no command line.
 
 **Posted text is never retyped**
 
-- **Decision:** Text whose exact bytes matter is never retyped by the model after the fact. There are two such texts. The MR/PR cost section, which must be the cost helper's output verbatim, is posted from a file; how `check-out` builds and posts that file is its step 7 (`skills/paf-check-out/SKILL.md`). The original description of an issue `upgrade-issue-to-paf` upgrades is never handled by the model at all: `paf-vcs edit-issue --append` reads it from the provider and writes it back itself (**Append-only upgrade of an existing issue**, §5). Only the main thread touches this file; agents receive content inline, or — the code reviewers — through the review input file, and the convention suggester through its own input file (§4, Input delivery). `create-issue` posts its body straight from a heredoc.
+- **Decision:** Text whose exact bytes matter is never retyped by the model after the fact. There are three such texts. The MR/PR cost section, which must be the cost helper's output verbatim, is posted from a file; how `check-out` builds and posts that file is its step 7 (`skills/paf-check-out/SKILL.md`). The original description of an issue `upgrade-issue-to-paf` upgrades is never handled by the model at all: `paf-vcs edit-issue --append` reads it from the provider and writes it back itself (**Append-only upgrade of an existing issue**, §5). Nor is the description of an issue whose acceptance criteria `check-out` ticks: the model only names the section, and `paf-vcs edit-issue --tick` does the rest (**Acceptance-criteria checkboxes ticked once confirmed**, §5). Only the main thread touches the cost section's file; agents receive content inline, or — the code reviewers — through the review input file, and the convention suggester through its own input file (§4, Input delivery). `create-issue` posts its body straight from a heredoc.
 - **Why:** A heredoc retyped in a later turn can differ from its source. `create-issue` has no approval gate whose approved text a file would have to preserve.
 - **Source:** PAF design choice; no external source.
 
@@ -608,7 +608,14 @@ Implemented — see [`docs/skills/report-paf-problem.md`](skills/report-paf-prob
 - **Decision:** The fingerprint covers the branch content only; changed acceptance criteria mean re-running `implement-issue`.
 - **Why:** The safety-net skip already ignored issue edits the same way.
 - **Source:** #121 (developer's choice).
-- **Accepted risk:** If the issue's acceptance criteria are edited after the hand-off while the code is unchanged, the fingerprint still matches, `check-out` skips both agents, and the edited criteria are not re-checked. An accepted limit, not a closed hole.
+- **Accepted risk:** If the issue's acceptance criteria are edited after the hand-off while the code is unchanged, the fingerprint still matches, `check-out` skips both agents, and the edited criteria are not re-checked, yet their checkboxes are ticked. An accepted limit, not a closed hole.
+
+**Acceptance-criteria checkboxes ticked once confirmed**
+
+- **Decision:** `check-out` ticks the checkboxes of the issue's acceptance-criteria section only once every criterion is confirmed met — by its own acceptance check or by the fingerprint match — and all of them in one write. A failed write never blocks the MR/PR; it is a deviation line of the final output. The model recognises the section by meaning and names its boundary lines; the adapter finds them and does the rewrite. As implemented: the spec-check step of `skills/paf-check-out/SKILL.md` and `edit-issue --tick` in `skills/paf-shared/paf-vcs`.
+- **Why:** Without it the issue shows every criterion open although the factory verified them all, and the closing line of the MR/PR does not help when it targets a non-default branch, where neither provider auto-closes the issue. One write after full confirmation means an issue is never half-ticked. The heading varies between issues, so a fixed match in the adapter would miss sections, while the rewrite itself must be exact, so it is not the model's (Posted text is never retyped, §2). The ticks are a record, not a gate, so failing to write them is no reason to hold back a verified change.
+- **Source:** #211 (developer's decisions).
+- **Accepted risk:** A run that stops after the tick, for example at the pre-merge validation, leaves the issue ticked although nothing shipped. If the tick itself failed in such a run, the failure output does not say so; the re-run tries again.
 
 **Hand-off snapshot**
 
