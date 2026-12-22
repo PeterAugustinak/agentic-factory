@@ -28,7 +28,9 @@ pricing.json after that is priced at the latest known rate of the same family
 never silently dropped. Each message is priced on its own, because a model
 priced by prompt length (`prompt_tiers` in pricing.json) bills each request at
 the tier its prompt length — input + cache reads + cache writes — selects. The
-ledger lives under the user's ~/.claude namespace, never in the project.
+ledger lives under the user's ~/.claude namespace, never in the project, in a folder
+named after the shared repository (`paf_state.py`), so runs in different worktrees
+of one repository add to the same ledger.
 
 Stopped runs are recovered, not lost. A skill that STOPs never reaches its
 `record` step, so its marker stays open. The marker therefore carries its own
@@ -83,6 +85,10 @@ import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+
+# Found next to this file also when the script is loaded by path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from paf_state import StateKeyError, shared_root
 
 PRICING_PATH = Path(__file__).resolve().parent / "pricing.json"
 LEDGER_ROOT = Path.home() / ".claude" / "paf" / "costs"
@@ -187,8 +193,14 @@ def utc_now() -> datetime:
 
 
 def project_slug() -> str:
-    """Claude Code derives the project dir from the cwd by replacing '/' with '-'."""
-    return os.getcwd().replace("/", "-")
+    """The ledger folder's name: the shared repository's path with '/' replaced by
+    '-'. Falls back to the current folder when git cannot name the repository, so a
+    cost command never stops a run over it."""
+    try:
+        root = shared_root()
+    except StateKeyError:
+        root = os.getcwd()
+    return root.replace("/", "-")
 
 
 def load_config() -> dict:

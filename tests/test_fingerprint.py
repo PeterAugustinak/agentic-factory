@@ -12,6 +12,7 @@ untracked file (with a space in its name), and an ignored file.
 """
 
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -315,6 +316,71 @@ class FingerprintTests(unittest.TestCase):
     def test_option_like_base_is_not_parsed_as_an_option(self):
         proc = self.run_helper("record", "--issue", ISSUE, "--base=--all")
         self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(self.record_files(), [])
+
+    def test_clear_outside_a_git_repo_reports_an_error(self):
+        outside = Path(self._tmp.name) / "plain"
+        outside.mkdir()
+        proc = self.run_helper("clear", "--issue", ISSUE, cwd=outside)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("ERROR:", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+
+    def break_key_lookup(self):
+        # Only the state key's git call fails; the content side still works.
+        bin_dir = Path(self._tmp.name) / "bin"
+        bin_dir.mkdir()
+        wrapper = bin_dir / "git"
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            'case " $* " in *" --git-common-dir "*) exit 128;; esac\n'
+            f'exec "{shutil.which("git")}" "$@"\n'
+        )
+        wrapper.chmod(0o755)
+        self.env["PATH"] = f"{bin_dir}{os.pathsep}{self.env['PATH']}"
+
+    def test_failed_key_lookup_fails_safe(self):
+        self.record()
+        self.break_key_lookup()
+        self.assertReview("could not recompute")
+
+    def test_failed_key_lookup_refuses_record(self):
+        self.break_key_lookup()
+        proc = self.run_helper("record", "--issue", ISSUE, "--base", "develop")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("ERROR: fingerprint not recorded", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertNotIn("FINGERPRINT=recorded", proc.stdout)
+        self.assertEqual(self.record_files(), [])
+
+    # --- a hand-off recorded in a linked worktree ------------------------------
+
+    def hand_off_in_worktree(self):
+        """Record in a worktree, commit there, and check the branch out here."""
+        self.git("stash", "-q", "--include-untracked")
+        wt = Path(self._tmp.name) / "wt"
+        self.git("worktree", "add", "-q", "-b", "feature/212-wt", str(wt), "develop")
+        (wt / "app.py").write_text("print('worktree')\n")
+        (wt / "added.py").write_text("added\n")
+        self.record(cwd=wt)
+        self.git("add", "-A", cwd=wt)
+        self.git("commit", "-q", "-m", "impl", cwd=wt)
+        self.git("worktree", "remove", "--force", str(wt))
+        self.git("checkout", "-q", "feature/212-wt")
+
+    def test_worktree_record_matches_the_same_content_in_the_main_checkout(self):
+        self.hand_off_in_worktree()
+        self.assertSkip()
+
+    def test_worktree_record_is_compared_with_the_main_checkouts_own_content(self):
+        self.hand_off_in_worktree()
+        self.write("app.py", "print('hand edit')\n")
+        self.assertReview("content changed")
+
+    def test_clear_in_the_main_checkout_removes_a_worktree_record(self):
+        self.hand_off_in_worktree()
+        self.assertEqual(len(self.record_files()), 1)
+        self.assertEqual(self.run_helper("clear", "--issue", ISSUE).returncode, 0)
         self.assertEqual(self.record_files(), [])
 
     # --- clear and argument validation -------------------------------------

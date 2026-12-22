@@ -23,11 +23,11 @@ fourth block follows: the MR/PR's earlier review threads, exactly as
 script itself, so this text never passes through the model's output either.
 
 It lives under the user's `~/.claude/paf/review-input/`, never in the project
-(docs/architecture.md §5), keyed by a hash of the repository root — the same key
-`paf-fingerprint.py` uses, so each worktree gets its own — and the issue number, or,
-in a run with no issue (`check-out` on a branch without one, #151), a hash of the
-branch name, so any branch name — even an empty one on a detached HEAD — gives a
-valid file name. In that mode the issue block states that no issue is linked.
+(docs/architecture.md §5), keyed by the shared repository (`paf_state.py`) and
+the issue number, or, in a run with no issue (`check-out` on a branch without one,
+#151), a hash of the branch name, so any branch name — even an empty one on a
+detached HEAD — gives a valid file name. In that mode the issue block states that
+no issue is linked.
 The agent-guard hook allows an agent `Read` of exactly that folder without a
 prompt (§3). `write` replaces any leftover; `clear` removes the file once the
 reviewers have finished, and each skill also runs it at the start of a run to
@@ -50,6 +50,10 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+# Keeps paf_state importable under `-P` / PYTHONSAFEPATH too.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from paf_state import StateKeyError, state_key
 
 # The hook's `review_input_dir()` names this same folder; the two must agree.
 INPUT_ROOT = Path.home() / ".claude" / "paf" / "review-input"
@@ -154,10 +158,8 @@ def repo_root() -> str:
     return os.fsdecode(_git(None, "rev-parse", "--show-toplevel").strip())
 
 
-def input_path(root: str, stem: str) -> Path:
-    # Keyed exactly like paf-fingerprint.py's records: distinct roots never share one.
-    key = hashlib.sha256(os.fsencode(root)).hexdigest()[:16]
-    return INPUT_ROOT / key / f"{stem}.md"
+def input_path(stem: str) -> Path:
+    return INPUT_ROOT / state_key() / f"{stem}.md"
 
 
 def _block(name: str, content: bytes, empty: str) -> bytes:
@@ -221,7 +223,7 @@ def cmd_write(args) -> None:
         threads = review_threads(args.change_request)
     root = repo_root()
     content = build(root, args.base, issue_text, threads)
-    path = input_path(root, stem)
+    path = input_path(stem)
     path.parent.mkdir(parents=True, exist_ok=True)
     # mkstemp creates the file readable only by its owner; write-then-rename means a
     # reader never sees a half-written file, and any leftover is replaced whole.
@@ -238,7 +240,7 @@ def cmd_write(args) -> None:
 
 def cmd_clear(args) -> None:
     stem, label = _file_key(args)
-    path = input_path(repo_root(), stem)
+    path = input_path(stem)
     path.unlink(missing_ok=True)
     try:
         path.parent.rmdir()  # only when no other file remains
@@ -266,7 +268,7 @@ def main() -> None:
     args = parser.parse_args()
     try:
         args.func(args)
-    except (ReviewInputError, OSError) as exc:
+    except (ReviewInputError, StateKeyError, OSError) as exc:
         sys.exit(f"ERROR: review input not {args.action}: {exc}")
 
 

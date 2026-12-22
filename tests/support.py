@@ -10,9 +10,13 @@ the installer ships. `skills/paf-shared/paf-vcs` is a Bash script, and
 repository, so their tests run the shipped file as a subprocess rather than
 loading it. `skills/paf-shared/paf-headless.py` starts and signals processes, so
 its tests run it as a subprocess too, against a stub `claude` on `PATH`.
+`skills/paf-shared/paf_state.py` has an importable name, and is loaded by path only
+because its folder is not a package.
 """
 
+import contextlib
 import importlib.util
+import os
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -24,9 +28,21 @@ FINGERPRINT = REPO_ROOT / "skills" / "paf-shared" / "paf-fingerprint.py"
 REVIEW_INPUT = REPO_ROOT / "skills" / "paf-shared" / "paf-review-input.py"
 SNAPSHOT = REPO_ROOT / "skills" / "paf-shared" / "paf-snapshot.py"
 READINESS = REPO_ROOT / "skills" / "paf-shared" / "paf-readiness.py"
+STATE = REPO_ROOT / "skills" / "paf-shared" / "paf_state.py"
 HEADLESS = REPO_ROOT / "skills" / "paf-shared" / "paf-headless.py"
 INSTALL = REPO_ROOT / "scripts" / "install.sh"
 UNINSTALL = REPO_ROOT / "scripts" / "uninstall.sh"
+
+
+@contextlib.contextmanager
+def chdir(folder):
+    """`contextlib.chdir`, which Python has only from 3.11 on."""
+    previous = os.getcwd()
+    os.chdir(folder)
+    try:
+        yield
+    finally:
+        os.chdir(previous)
 
 
 def load_module(path, name):

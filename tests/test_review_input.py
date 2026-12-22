@@ -20,7 +20,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tests.support import REVIEW_INPUT
+from tests.support import REVIEW_INPUT, STATE
 
 ISSUE = "120"
 ISSUE_TEXT = (
@@ -73,8 +73,8 @@ class ReviewInputTests(unittest.TestCase):
         return subprocess.run([sys.executable, str(REVIEW_INPUT), *args], cwd=cwd or self.repo,
                               env=self.env, input=stdin, capture_output=True)
 
-    def expected_path(self, root=None):
-        key = hashlib.sha256(os.fsencode(str(root or self.repo))).hexdigest()[:16]
+    def expected_path(self):
+        key = hashlib.sha256(os.fsencode(str(self.repo))).hexdigest()[:16]
         return self.home / ".claude" / "paf" / "review-input" / key / f"{ISSUE}.md"
 
     def write_input(self, cwd=None):
@@ -180,16 +180,26 @@ class ReviewInputTests(unittest.TestCase):
         self.assertNotIn(b"STALE", path.read_bytes())
         self.assertEqual([p.name for p in path.parent.iterdir()], [path.name])
 
-    def test_worktree_gets_its_own_file_and_created_files(self):
+    def add_worktree(self):
         wt = Path(self._tmp.name).resolve() / "wt"
         self.git("worktree", "add", "-q", "-b", "feature/120-wt", str(wt), "develop")
+        return wt
+
+    def test_worktrees_share_one_file_holding_the_writers_own_change(self):
+        wt = self.add_worktree()
         (wt / "only-in-wt.py").write_text("x\n")
-        self.write_input(cwd=wt)
-        self.write_input()
-        wt_path, main_path = self.expected_path(wt), self.expected_path()
-        self.assertNotEqual(wt_path, main_path)
-        self.assertEqual(self.block(wt_path.read_bytes(), "CREATED FILES"), b"only-in-wt.py\n")
-        self.assertEqual(self.block(main_path.read_bytes(), "CREATED FILES"), b"new file.py\n")
+        path = self.expected_path()
+        for cwd, created in ((wt, b"only-in-wt.py\n"), (self.repo, b"new file.py\n")):
+            with self.subTest(cwd=cwd.name):
+                proc = self.write_input(cwd=cwd)
+                self.assertEqual(proc.stdout.decode().strip(), f"REVIEW_INPUT={path}")
+                self.assertEqual(self.block(path.read_bytes(), "CREATED FILES"), created)
+
+    def test_clear_in_the_main_checkout_removes_a_worktrees_file(self):
+        self.write_input(cwd=self.add_worktree())
+        self.assertTrue(self.expected_path().exists())
+        self.assertEqual(self.run_helper("clear", "--issue", ISSUE).returncode, 0)
+        self.assertFalse(self.expected_path().exists())
 
     # --- failures -------------------------------------------------------------
 
@@ -239,6 +249,14 @@ class ReviewInputTests(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn(b"ERROR: review input not written", proc.stderr)
         self.assertFalse((self.home / ".claude" / "paf" / "review-input").exists())
+
+    def test_clear_outside_a_git_repository_fails(self):
+        outside = Path(self._tmp.name) / "plain"
+        outside.mkdir()
+        proc = self.run_helper("clear", "--issue", ISSUE, cwd=outside)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn(b"ERROR: review input not", proc.stderr)
+        self.assertNotIn(b"Traceback", proc.stderr)
 
     # --- clear ----------------------------------------------------------------
 
@@ -379,6 +397,7 @@ class ReviewInputTests(unittest.TestCase):
         shared.mkdir(exist_ok=True)
         helper = shared / "paf-review-input.py"
         helper.write_bytes(REVIEW_INPUT.read_bytes())
+        (shared / STATE.name).write_bytes(STATE.read_bytes())
         stub = shared / "paf-vcs"
         stub.write_text(
             "#!/bin/sh\n"

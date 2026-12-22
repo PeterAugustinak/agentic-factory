@@ -13,6 +13,8 @@ import argparse
 import contextlib
 import io
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -20,7 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
-from tests.support import REPO_ROOT, REPORT_COST, load_module
+from tests.support import chdir, REPO_ROOT, REPORT_COST, load_module
 
 cost = load_module(REPORT_COST, "paf_report_cost")
 
@@ -1164,6 +1166,66 @@ class StoppedRunTests(CliTestCase):
         self.assertIn("WARNING: no transcript for session gone", out)
         self.assertIn("No cost ledger found", out)
         self.assertFalse(cost.mark_path("gone", "implement-issue").exists())
+
+
+class SharedRepositoryLedgerTests(CliTestCase):
+    """With no `--project`, as the skills call it, the ledger is the shared
+    repository's, whichever worktree or subdirectory a run starts in."""
+
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch.dict(os.environ, {
+            "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+        })
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        root = Path(os.path.realpath(self.dir))
+        self.repo, self.wt = root / "repo", root / "wt"
+        (self.repo / "sub").mkdir(parents=True)
+        self.git("init", "-q", "-b", "develop")
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.com",
+                 "commit", "-q", "--allow-empty", "-m", "base")
+        self.git("worktree", "add", "-q", "-b", "feature/56-x", str(self.wt))
+
+    def git(self, *args):
+        subprocess.run(["git", *args], cwd=self.repo, check=True, capture_output=True)
+
+    def slug_from(self, folder):
+        with chdir(folder):
+            return cost.project_slug()
+
+    def test_every_folder_of_the_repository_gives_one_ledger(self):
+        expected = str(self.repo).replace("/", "-")
+        for folder in (self.repo, self.repo / "sub", self.wt):
+            with self.subTest(folder=folder.name):
+                self.assertEqual(self.slug_from(folder), expected)
+
+    def test_falls_back_to_the_current_folder_when_git_cannot_answer(self):
+        plain = self.repo.parent / "plain"
+        plain.mkdir()
+        self.assertEqual(self.slug_from(plain), str(plain).replace("/", "-"))
+        with mock.patch.dict(os.environ, {"PATH": str(plain)}):
+            self.assertEqual(self.slug_from(self.wt), str(self.wt).replace("/", "-"))
+
+    def test_worktree_runs_are_totalled_and_removed_in_the_main_checkout(self):
+        transcript = self.dir / "sess1.jsonl"
+        transcript.write_text(json.dumps(
+            record("2026-07-25T10:01:00Z", "claude-sonnet-5", mid="m", input_tokens=1)) + "\n")
+        run = {"session": "sess1", "issue": self.ISSUE, "project": None}
+        with mock.patch.object(cost, "transcript_paths", lambda session: [transcript]):
+            with chdir(self.wt):
+                self.run_command(cost.cmd_mark, skill="implement-issue", **run)
+                self.run_command(cost.cmd_record, skill="implement-issue", since=None, **run)
+                # This one stops: its open marker is all it leaves behind.
+                self.run_command(cost.cmd_mark, skill="upgrade-issue-to-paf", **run)
+            with chdir(self.repo):
+                out = self.run_command(cost.cmd_aggregate, issue=self.ISSUE, project=None,
+                                       cleanup=True)
+        self.assertIn("| implement-issue |", out)
+        self.assertIn("| upgrade-issue-to-paf-stopped |", out)
+        self.assertEqual(list(cost.LEDGER_ROOT.glob("*/*.jsonl")), [])
+        self.assertEqual(list(cost.MARK_ROOT.glob("*.start")), [])
+
 
 class ChildSessionTests(CliTestCase):
     """Headless agent runs (#154) are sessions of their own, logged under the parent
