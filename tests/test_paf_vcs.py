@@ -1138,20 +1138,19 @@ class AddToEpicTests(EpicVerbRunner, unittest.TestCase):
         self.assertEqual(self.calls(), [])
 
 
-class EditIssueTests(VcsRunner, unittest.TestCase):
-    """edit-issue --append: read the description, write it back unchanged plus the appendix."""
+class EditIssueRunner(VcsRunner):
+    """Runs an edit-issue mode against a stubbed description and reads back what it wrote."""
 
     VIEW_ARGV = {"gh": ["issue", "view", "61", "--json", "body"],
                  "glab": ["issue", "view", "-R", GLAB_REPO, "61", "--output", "json"]}
     FIELD = {"gh": "body", "glab": "description"}
-    APPENDIX = "## For implementation agent\n\n<details>\n$(id) `id` 'q' \"d\"\n</details>"
 
     def edit(self, provider, view, stdin=None, **stub_env):
         self.use(provider)
         self.stub_env["PAF_STUB_VIEW_OUTPUT"] = view
         self.stub_env.update(stub_env)
-        return self.vcs("edit-issue", "61", "--append",
-                        stdin=self.APPENDIX if stdin is None else stdin)
+        return self.vcs("edit-issue", "61", self.MODE,
+                        stdin=self.STDIN if stdin is None else stdin)
 
     def view_of(self, provider, description):
         return json.dumps({self.FIELD[provider]: description, "title": "T"})
@@ -1169,6 +1168,17 @@ class EditIssueTests(VcsRunner, unittest.TestCase):
         self.assertEqual(argv[:-1], ["issue", "update", "-R", GLAB_REPO, "61", "--description"])
         self.assertTrue(calls[2]["stdin_is_devnull"])
         return argv[-1]
+
+    def assertNoEdit(self):
+        self.assertEqual(len(self.calls()), 2, self.calls())  # auth probe and view only
+
+
+class EditIssueTests(EditIssueRunner, unittest.TestCase):
+    """edit-issue --append: read the description, write it back unchanged plus the appendix."""
+
+    MODE = "--append"
+    APPENDIX = "## For implementation agent\n\n<details>\n$(id) `id` 'q' \"d\"\n</details>"
+    STDIN = APPENDIX
 
     def test_the_description_is_kept_byte_for_byte_before_the_appendix(self):
         for original in (NASTY_BODY, "crlf\r\nline\r\n", "trailing newlines\n\n\n", "ünïcode — ✓", "-"):
@@ -1201,7 +1211,7 @@ class EditIssueTests(VcsRunner, unittest.TestCase):
                     self.fresh()
                     proc = self.edit(provider, view)
                     self.assertFailed(proc, f"could not read the issue's {self.FIELD[provider]}")
-                    self.assertEqual(len(self.calls()), 2)  # auth probe and view, no edit
+                    self.assertNoEdit()
                     self.assertEqual(proc.stdout, "")
 
     def test_a_failed_view_never_edits_and_keeps_its_status(self):
@@ -1210,7 +1220,7 @@ class EditIssueTests(VcsRunner, unittest.TestCase):
                 self.fresh()
                 proc = self.edit(provider, self.view_of(provider, "orig"), PAF_STUB_VIEW_RC="5")
                 self.assertEqual(proc.returncode, 5, proc.stderr)
-                self.assertEqual(len(self.calls()), 2)
+                self.assertNoEdit()
 
     def test_the_edit_output_passes_through(self):
         for provider in ("gh", "glab"):
@@ -1245,6 +1255,105 @@ class EditIssueTests(VcsRunner, unittest.TestCase):
             capture_output=True, text=True, env=self.env(), timeout=10,
         )
         self.assertFailed(proc, "edit-issue: expected content on stdin")
+        self.assertEqual(self.calls(), [])
+
+
+class TickIssueTests(EditIssueRunner, unittest.TestCase):
+    """edit-issue --tick: tick the checkboxes of one section, change no other byte."""
+
+    MODE = "--tick"
+    HEADING = "## Acceptance criteria"
+    NEXT = "## For implementation agent"
+    STDIN = f"{HEADING}\n{NEXT}\n"
+    BEFORE = "## Goal\n\n- [ ] not a criterion — $(id) `id`\n\n"
+    AFTER = "\n### Scope\n- [ ] not a criterion either\n\n\n"
+
+    def assertTicks(self, original, expected, stdin=None):
+        for provider in ("gh", "glab"):
+            with self.subTest(provider=provider, original=original, stdin=stdin):
+                self.fresh()
+                proc = self.edit(provider, self.view_of(provider, original), stdin=stdin)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(self.written(provider), expected)
+
+    def test_only_the_section_is_ticked_and_every_other_byte_is_kept(self):
+        section = "{h}\n\n- [{b}] one\n  - [{b}] nested\n### Group\n- [{b}] ünïcode ✓  \n- [x] done\n"
+        for newline in ("\n", "\r\n"):
+            original, expected = (
+                (self.BEFORE + section.format(h=self.HEADING, b=box) + self.NEXT + self.AFTER)
+                .replace("\n", newline) for box in (" ", "x"))
+            self.assertTicks(original, expected)
+
+    def test_a_checkbox_that_does_not_start_a_list_item_is_kept(self):
+        kept = "Every `- [ ]` reads `- [x]`.\n- [ ](https://example.com)\n- text - [ ] text\n"
+        self.assertTicks(f"{self.HEADING}\n{kept}- [ ] a `- [ ]` box\n{self.NEXT}\n",
+                         f"{self.HEADING}\n{kept}- [x] a `- [ ]` box\n{self.NEXT}\n")
+
+    def test_the_section_is_found_whatever_its_heading(self):
+        for heading in ("# Desired Outcome / Acceptance criteria", "# AC", "**Done when** $(id) \"q\" 'q':"):
+            self.assertTicks(f"intro\n{heading}  \n- [ ] one\n# Notes\n- [ ] two",
+                             f"intro\n{heading}  \n- [x] one\n# Notes\n- [ ] two",
+                             stdin=f"{heading}\n# Notes\n")
+
+    def test_a_section_without_a_following_line_runs_to_the_end(self):
+        self.assertTicks(f"- [ ] before\n{self.HEADING}\n- [ ] one\n- [ ] two\n\n",
+                         f"- [ ] before\n{self.HEADING}\n- [x] one\n- [x] two\n\n",
+                         stdin=self.HEADING)
+
+    def test_the_section_ends_at_the_first_following_line_after_its_heading(self):
+        self.assertTicks(f"---\n{self.HEADING}\n- [ ] one\n---\n- [ ] two\n---\n",
+                         f"---\n{self.HEADING}\n- [x] one\n---\n- [ ] two\n---\n",
+                         stdin=f"{self.HEADING}\n---")
+
+    def test_nothing_to_tick_writes_nothing_and_succeeds(self):
+        for section in ("", "- plain\n", "- [x] done\n- [X] done\n"):
+            for provider in ("gh", "glab"):
+                with self.subTest(provider=provider, section=section):
+                    self.fresh()
+                    body = f"{self.BEFORE}{self.HEADING}\n{section}{self.NEXT}{self.AFTER}"
+                    proc = self.edit(provider, self.view_of(provider, body))
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertIn("nothing was changed", proc.stdout)
+                    self.assertNoEdit()
+
+    def test_a_section_that_cannot_be_located_is_an_error_and_writes_nothing(self):
+        section = f"{self.HEADING}\n- [ ] one\n"
+        for body, stdin in (
+            (None, None),
+            ("## Goal\n- [ ] one\n", None),
+            (section, None),  # the following line is missing
+            (f"{self.NEXT}\n{section}", None),  # it occurs only before the section
+            (f"{section}{section}{self.NEXT}\n", None),  # the heading is ambiguous
+            (f"{section}{self.NEXT}\n", f"{self.HEADING}\n{self.NEXT}\nthird"),
+        ):
+            for provider in ("gh", "glab"):
+                with self.subTest(provider=provider, body=body, stdin=stdin):
+                    self.fresh()
+                    proc = self.edit(provider, self.view_of(provider, body), stdin=stdin)
+                    self.assertFailed(proc, "edit-issue: could not locate the section")
+                    self.assertNoEdit()
+
+    def test_unreadable_view_output_never_edits(self):
+        for provider in ("gh", "glab"):
+            with self.subTest(provider=provider):
+                self.fresh()
+                proc = self.edit(provider, "not json")
+                self.assertFailed(proc, f"could not read the issue's {self.FIELD[provider]}")
+                self.assertNoEdit()
+
+    def test_a_failed_view_or_edit_keeps_its_status(self):
+        body = f"{self.HEADING}\n- [ ] one\n{self.NEXT}\n"
+        for provider in ("gh", "glab"):
+            for variable, calls in (("PAF_STUB_VIEW_RC", 2), ("PAF_STUB_RC", 3)):
+                with self.subTest(provider=provider, variable=variable):
+                    self.fresh()
+                    proc = self.edit(provider, self.view_of(provider, body), **{variable: "5"})
+                    self.assertEqual(proc.returncode, 5, proc.stderr)
+                    self.assertEqual(len(self.calls()), calls)
+
+    def test_an_empty_section_name_is_rejected_before_any_call(self):
+        proc = self.edit("gh", self.view_of("gh", "orig"), stdin="\n")
+        self.assertFailed(proc, "edit-issue: nothing to tick on stdin")
         self.assertEqual(self.calls(), [])
 
 
@@ -1288,7 +1397,9 @@ class FailureTests(VcsRunner, unittest.TestCase):
             (("edit-issue",), "edit-issue: issue id is required"),
             (("edit-issue", "--append"), "edit-issue: issue id is required"),
             (("edit-issue", "", "--append"), "edit-issue: issue id is required"),
-            (("edit-issue", "61"), "edit-issue: --append is required"),
+            (("edit-issue", "61"), "edit-issue: --append or --tick is required"),
+            (("edit-issue", "--tick"), "edit-issue: issue id is required"),
+            (("edit-issue", "61", "--append", "--tick"), "edit-issue: give exactly one of --append and --tick"),
             (("edit-issue", "61", "--append", "--body", "x"), "edit-issue: unknown flag '--body'"),
             (("edit-issue", "61", "62", "--append"), "edit-issue: unexpected argument '62'"),
         ):

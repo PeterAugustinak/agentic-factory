@@ -26,6 +26,7 @@
 #   paf-vcs view-issue <id>
 #   paf-vcs comment-issue <id>                                 (message on stdin)
 #   paf-vcs edit-issue <id> --append                           (appendix on stdin)
+#   paf-vcs edit-issue <id> --tick                             (section lines on stdin)
 #   paf-vcs list-labels
 #   paf-vcs create-change-request --base <branch> --title <t>  (body on stdin)
 #   paf-vcs check-epic
@@ -62,6 +63,13 @@
 # provider's JSON, and writes back that description byte for byte, a blank
 # line, then the appendix — neither CLI can append, so the whole description is
 # replaced, and the caller never retypes the original text.
+# `edit-issue --tick` reads and writes back the description the same way, turning
+# `- [ ]` into `- [x]` in one section and changing no other byte. The caller names
+# the section on stdin: its heading line, then, unless the section ends the
+# description, the first non-blank line after it. Lines are compared without surrounding
+# whitespace, and the heading line must occur exactly once. Only a checkbox that
+# starts a list item counts, not a `- [ ]` quoted in a sentence. When there is none
+# to tick it writes nothing and exits 0.
 #
 # The MR/PR verbs serve the review of an existing MR/PR; each takes a plain number.
 # `view-change-request` prints `TARGET=<target branch>` (a plain branch name, or an
@@ -220,11 +228,15 @@ if not isinstance(url, str) or not url or any(c.isspace() for c in url):
     sys.exit(1)
 sys.stdout.write("NUMBER=%d\nURL=%s\n---\n%s\n" % (iid, url, url))'
 
-# Reads the issue JSON on stdin and prints its description (the field named in
-# argv[1]) byte for byte, then a blank line and the appendix from
-# PAF_VCS_APPENDIX; an empty or null description gets the appendix alone.
+# Reads the issue JSON on stdin and prints its edited description (the field named
+# in argv[1]). argv[2] is the edit, PAF_VCS_EDIT_INPUT its input:
+#   append — the description byte for byte, then a blank line and the input; an
+#            empty or null description gets the input alone.
+#   tick   — the description with `- [ ]` turned into `- [x]` in the section the
+#            input names: its heading line, then optionally the first non-blank line after it.
+#            Exits 3 when there is nothing to tick, 4 when the section is not found.
 # Exits 1 when the JSON or the field is missing or malformed.
-APPEND_PY='import json, os, sys
+EDIT_PY='import json, os, re, sys
 try:
     issue = json.loads(sys.stdin.buffer.read())
 except ValueError:
@@ -236,8 +248,26 @@ if body is None:
     body = ""
 if not isinstance(body, str):
     sys.exit(1)
-body = body.encode("utf-8")
-sys.stdout.buffer.write(body + (b"\n\n" if body else b"") + os.environb[b"PAF_VCS_APPENDIX"])'
+given = os.environb[b"PAF_VCS_EDIT_INPUT"]
+if sys.argv[2] == "append":
+    body = body.encode("utf-8")
+    sys.stdout.buffer.write(body + (b"\n\n" if body else b"") + given)
+    sys.exit(0)
+wanted = [line.strip() for line in given.decode("utf-8").split("\n") if line.strip()]
+lines = body.split("\n")  # not splitlines(): a carriage return stays part of its line
+plain = [line.strip() for line in lines]
+if len(wanted) not in (1, 2) or plain.count(wanted[0]) != 1:
+    sys.exit(4)
+start, end = plain.index(wanted[0]) + 1, len(lines)
+if len(wanted) == 2:
+    if wanted[1] not in plain[start:]:
+        sys.exit(4)
+    end = plain.index(wanted[1], start)
+ticked = [re.sub(r"^([ \t]*- )\[ \](?=\s|$)", r"\1[x]", line) for line in lines[start:end]]
+if ticked == lines[start:end]:
+    sys.exit(3)
+lines[start:end] = ticked
+sys.stdout.buffer.write("\n".join(lines).encode("utf-8"))'
 
 # Reads a namespace on stdin and prints its `kind` (`user` or `group`); exits 1
 # when the JSON or the kind is missing or anything else.
@@ -419,19 +449,21 @@ cmd_comment_issue() {
 }
 
 cmd_edit_issue() {
-  local id="" append=0
+  local id="" mode=""
   while [ $# -gt 0 ]; do
     case "$1" in
-      --append) append=1; shift ;;
+      --append|--tick)
+        [ -z "$mode" ] || err "edit-issue: give exactly one of --append and --tick"
+        mode="${1#--}"; shift ;;
       -*) err "edit-issue: unknown flag '$1'" ;;
       *) [ -z "$id" ] || err "edit-issue: unexpected argument '$1'"; id="$1"; shift ;;
     esac
   done
   [ -n "$id" ] || err "edit-issue: issue id is required"
-  [ "$append" -eq 1 ] || err "edit-issue: --append is required (appending to the description is the only edit)"
-  local appendix
-  appendix="$(read_stdin edit-issue)"
-  [ -n "$appendix" ] || err "edit-issue: nothing to append on stdin"
+  [ -n "$mode" ] || err "edit-issue: --append or --tick is required"
+  local input
+  input="$(read_stdin edit-issue)"
+  [ -n "$input" ] || err "edit-issue: nothing to ${mode} on stdin"
   local provider
   provider="$(resolve_provider)"
 
@@ -445,9 +477,14 @@ cmd_edit_issue() {
     field="description"
   fi
   # The trailing `x` keeps any trailing newlines of the description, which `$(…)` would strip.
-  local body
-  body="$(printf '%s' "$view" | PAF_VCS_APPENDIX="$appendix" python3 -I -c "$APPEND_PY" "$field" && printf x)" \
-    || err "edit-issue: could not read the issue's ${field} from the provider output; nothing was changed."
+  local body rc=0
+  body="$(printf '%s' "$view" | PAF_VCS_EDIT_INPUT="$input" python3 -I -c "$EDIT_PY" "$field" "$mode" && printf x)" || rc=$?
+  case "$rc" in
+    0) ;;
+    3) echo "edit-issue: no unticked checkbox in the section; nothing was changed."; return ;;
+    4) err "edit-issue: could not locate the section in the issue's ${field} (expected on stdin: its heading line, found exactly once, then optionally the first non-blank line after the section); nothing was changed." ;;
+    *) err "edit-issue: could not read the issue's ${field} from the provider output; nothing was changed." ;;
+  esac
   body="${body%x}"
 
   if [ "$provider" = "gh" ]; then

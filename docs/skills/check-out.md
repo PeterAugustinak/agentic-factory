@@ -16,12 +16,12 @@ Run `/paf:check-out [optional issue-number]` on the feature branch once you have
 2. **Safety net.** Only when the content changed since the hand-off (or the fingerprint cannot confirm it did not): `senior-engineer-reviewer` runs as a high-level pass over the whole diff, looking for regressions in your hand-edits. It is asked to report only critical regressions, as errors, and no warnings. It reads the issue verbatim and the change manifest from the review input file, which a helper writes under `~/.claude/paf/review-input/` (never in the project) and deletes once the review is done; a helper failure stops the run. What its Decisions and Constraints, with the binding Approach and Acceptance criteria, decide or put out of scope is not a finding (for an issue without the agent section, whatever its body states). An `error` stops the run. On a fingerprint match it is skipped, silently.
    Without an issue it always runs, as a **full functional review**, since nothing reviewed this code before: its review input file says no issue is linked and is keyed by a hash of the branch name, so any branch name works. An `error` stops the run; warnings do not, and are listed in the output.
    Alongside it, when a hand-off snapshot and a project instructions file (`CLAUDE.md` or `AGENTS.md`) exist, `convention-suggester` reads the diff between `/paf:implement-issue`'s hand-off snapshot and the current code, from an input file of its own under `~/.claude/paf/review-input/`, and suggests at most three general conventions your hand-edits show that the instructions do not state yet. It is advisory: if its input cannot be produced, or it fails or returns malformed output, the suggestions are skipped and the run continues. Without an issue it is skipped.
-3. **Spec check.** Skipped without an issue: there are no acceptance criteria. Otherwise, only when the content changed (the same condition as step 2): `quality-assurer` confirms every acceptance criterion; an unmet one stops the run. The criteria are the section that holds them, whatever its heading; for an issue with none (or an empty section), it checks against the issue body instead, silently. On a fingerprint match it is skipped, silently: `/paf:implement-issue`'s own acceptance check already passed on that exact content. Once every criterion is met, each convention suggestion is asked as its own question — what was noticed and the suggested sentence — with **Add** (the sentence is written into the project instructions file and committed with the feature) or **Skip** (nothing is written; so is a dismissed question). The fingerprint covers the branch content, not the issue, so criteria edited after the hand-off mean re-running `/paf:implement-issue`.
+3. **Spec check.** Skipped without an issue: there are no acceptance criteria. Otherwise, only when the content changed (the same condition as step 2): `quality-assurer` confirms every acceptance criterion; an unmet one stops the run. The criteria are the section that holds them, whatever its heading; for an issue with none (or an empty section), it checks against the issue body instead, silently. On a fingerprint match it is skipped, silently: `/paf:implement-issue`'s own acceptance check already passed on that exact content. Once every criterion is confirmed met — by `quality-assurer`, or by the fingerprint match — the skill ticks the checkboxes (`- [ ]` to `- [x]`) in the issue's acceptance-criteria section, whatever its heading, and changes nothing else in the issue. The issue is left unchanged when the run stops before that point, when it has no such section or the section has no unticked checkbox, and in a run without an issue. If the write fails, the run continues and the output says so. A run that stops later, for example at the pre-merge check, leaves the checkboxes ticked. Then each convention suggestion is asked as its own question — what was noticed and the suggested sentence — with **Add** (the sentence is written into the project instructions file and committed with the feature) or **Skip** (nothing is written; so is a dismissed question). The fingerprint covers the branch content, not the issue, so criteria edited after the hand-off are ticked without being checked again: re-run `/paf:implement-issue` for them.
 4. **Pre-merge.** The project's full pre-merge command runs. On failure, the project's optional auto-fix command runs once and the check re-runs once. If only named tests still fail, each is re-run on its own once with the project's test command: all passing continues, one still failing stops the run and names it. Any other failure stops the run.
 5. **Commit & push.** Whatever is still uncommitted is committed (without an issue, with a message written from the change, no issue reference); the branch is pushed.
 6. **Cost.** The run's cost goes into the feature's cost ledger.
 7. **MR/PR.** The skill totals the feature's cost, removes the hand-off fingerprint and snapshot, and opens the MR/PR from a fixed description template, written to a temporary file so the cost table stays verbatim. Its Deviations section names only what the issue's Approach, Decisions, Constraints, or acceptance criteria state and the code does differently. Without an issue there is no `Closes` line and no Deviations section, the title's description is written from the change, and no fingerprint or snapshot is removed; the cost section is keyed by the branch.
-8. **Output.** On success: `Result: success`, the MR/PR link, and one line per deviation from the standard run, only when it applies (the safety-net review ran, the pre-merge auto-fix ran and what it changed, the convention suggestions were skipped), then this run's cost. Without an issue there is no `Safety-net review ran:` line; instead, just before the cost, one line each for what was skipped because there is no issue (issue fetch, fingerprint check, spec check, convention suggestions) and one line per reviewer warning. On any stop: `Result: failure`, `Blocker:`, `Next:`, then the failing findings verbatim, one per line. A blank line separates every field. Nothing else.
+8. **Output.** On success: `Result: success`, the MR/PR link, and one line per deviation from the standard run, only when it applies (the safety-net review ran, the pre-merge auto-fix ran and what it changed, the checkboxes could not be ticked, the convention suggestions were skipped), then this run's cost. Without an issue there is no `Safety-net review ran:` line; instead, just before the cost, one line each for what was skipped because there is no issue (issue fetch, fingerprint check, spec check, convention suggestions) and one line per reviewer warning. On any stop: `Result: failure`, `Blocker:`, `Next:`, then the failing findings verbatim, one per line. A blank line separates every field. Nothing else.
 
 ```text
 /paf:check-out
@@ -32,6 +32,10 @@ Run `/paf:check-out [optional issue-number]` on the feature branch once you have
       |                       | (no spec check, no suggestions)
       |                       v
       |                [skill] pre-merge (below)
+      |--- match --> [skill] tick the checkboxes (both agents skipped)
+      |                       |
+      |                       v
+      |                [skill] pre-merge (below)
       |--- changed --> [agent] senior-engineer-reviewer --- error --> STOP
       |                + [agent] convention-suggester (advisory, alongside)
       |                       |
@@ -39,9 +43,11 @@ Run `/paf:check-out [optional issue-number]` on the feature branch once you have
       |                [agent] quality-assurer --- unmet --> STOP
       |                       |
       |                       v
+      |                [skill] tick the issue's acceptance-criteria checkboxes
+      |                       |
+      |                       v
       |                [skill + human] ask each convention suggestion: Add / Skip
       |                       |
-      | match (skip both)     |
       v                       v
   [skill] pre-merge --- fail --> auto-fix once, re-check --> still failing:
       |                            failed tests only --> re-run each alone once --> still failing: STOP
@@ -77,6 +83,7 @@ The run is priced from its start mark onward, then the whole feature (`create-is
 
 - [`agents/senior-engineer-reviewer.md`](../../agents/senior-engineer-reviewer.md), [`agents/quality-assurer.md`](../../agents/quality-assurer.md), and [`agents/convention-suggester.md`](../../agents/convention-suggester.md): the three agents.
 - [`skills/paf-shared/output-contract.md`](../../skills/paf-shared/output-contract.md): how agent output is parsed.
+- [`skills/paf-shared/paf-vcs`](../../skills/paf-shared/paf-vcs): the provider adapter; its `edit-issue --tick` verb ticks the checkboxes.
 - [`skills/paf-shared/paf-review-input.py`](../../skills/paf-shared/paf-review-input.py): the reviewer's input file.
 - [`skills/paf-shared/paf-fingerprint.py`](../../skills/paf-shared/paf-fingerprint.py): the hand-off fingerprint.
 - [`skills/paf-shared/paf-snapshot.py`](../../skills/paf-shared/paf-snapshot.py): the hand-off snapshot and the convention suggester's input file.
