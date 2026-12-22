@@ -278,7 +278,7 @@ class ShippedPricingFileTests(unittest.TestCase):
 
     # Five rates in the order input / 5m write / 1h write / cache read / output,
     # USD per MTok, from https://platform.claude.com/docs/en/about-claude/pricing
-    # (read 2026-11-13).
+    # (read 2026-12-22).
     EXPECTED = {
         "claude-fable-5-2": (8.0, 10.0, 16.0, 0.20, 40.0),
         "claude-mythos-5-2": (8.0, 10.0, 16.0, 0.20, 40.0),
@@ -286,6 +286,7 @@ class ShippedPricingFileTests(unittest.TestCase):
         "claude-mythos-5-1": (10.0, 12.50, 20.0, 0.25, 50.0),
         "claude-fable-5": (10.0, 12.50, 20.0, 1.0, 50.0),
         "claude-mythos-5": (10.0, 12.50, 20.0, 1.0, 50.0),
+        "claude-opus-5-6": (4.0, 5.0, 8.0, 0.20, 20.0),
         "claude-opus-5-5": (4.0, 5.0, 8.0, 0.20, 20.0),
         "claude-opus-5": (5.0, 6.25, 10.0, 0.50, 25.0),
         "claude-opus-4-8": (5.0, 6.25, 10.0, 0.50, 25.0),
@@ -294,6 +295,7 @@ class ShippedPricingFileTests(unittest.TestCase):
         "claude-opus-4-5": (5.0, 6.25, 10.0, 0.50, 25.0),
         "claude-opus-4-1": (15.0, 18.75, 30.0, 1.50, 75.0),
         "claude-opus-4": (15.0, 18.75, 30.0, 1.50, 75.0),
+        "claude-sonnet-5-6": (2.0, 2.50, 4.0, 0.10, 10.0),
         "claude-sonnet-5-5": (2.0, 2.50, 4.0, 0.10, 10.0),
         "claude-sonnet-5": (2.0, 2.50, 4.0, 0.20, 10.0),
         "claude-sonnet-4-6": (3.0, 3.75, 6.0, 0.30, 15.0),
@@ -336,9 +338,10 @@ class ShippedPricingFileTests(unittest.TestCase):
         self.assertNotIn("cache read = 0.1x input", comment)
         self.assertNotIn("follow the documented multipliers", comment)
 
-    def test_opus_and_sonnet_5_5_cache_reads_are_0_05x_input(self):
+    def test_opus_and_sonnet_5_5_and_5_6_cache_reads_are_0_05x_input(self):
         models = shipped_models()
-        for model in ("claude-opus-5-5", "claude-sonnet-5-5"):
+        for model in ("claude-opus-5-6", "claude-opus-5-5",
+                      "claude-sonnet-5-6", "claude-sonnet-5-5"):
             with self.subTest(model=model):
                 rates = models[model]
                 self.assertAlmostEqual(rates["cache_read"], 0.05 * rates["input"])
@@ -346,7 +349,7 @@ class ShippedPricingFileTests(unittest.TestCase):
 
 
 class ShippedPricingCostTests(unittest.TestCase):
-    """Runs on the 5.5 models priced through the real pricing.json: each at its
+    """Runs on the 5.x models priced through the real pricing.json: each at its
     own rates, never a same-family fallback."""
 
     def setUp(self):
@@ -367,7 +370,9 @@ class ShippedPricingCostTests(unittest.TestCase):
 
     def test_flat_models_price_at_their_own_rates(self):
         for model, expected in (
+            ("claude-opus-5-6", 37.2),      # 4 + 20 + 5 + 8 + 0.20
             ("claude-opus-5-5", 37.2),      # 4 + 20 + 5 + 8 + 0.20
+            ("claude-sonnet-5-6", 18.6),    # 2 + 10 + 2.50 + 4 + 0.10
             ("claude-sonnet-5-5", 18.6),    # 2 + 10 + 2.50 + 4 + 0.10
             ("claude-sonnet-5", 18.7),      # 2 + 10 + 2.50 + 4 + 0.20
         ):
@@ -427,7 +432,7 @@ class ShippedPricingCostTests(unittest.TestCase):
         result = self.price("claude-opus-6", input_tokens=1_000_000)
         self.assertEqual(
             result["fallback_models"],
-            [{"model": "claude-opus-6", "priced_as": "claude-opus-5-5", "family": "opus"}],
+            [{"model": "claude-opus-6", "priced_as": "claude-opus-5-6", "family": "opus"}],
         )
         self.assertAlmostEqual(result["total_cost_usd"], 4.0)
 
@@ -887,7 +892,7 @@ class RecordOutputTests(CliTestCase):
 
 
 class ShippedPricingRecordOutputTests(CliTestCase):
-    """`cmd_record` against the real pricing.json's models: a 5.5 run prints no
+    """`cmd_record` against the real pricing.json's models: a 5.5 or 5.6 run prints no
     fallback NOTE, and a genuinely missing model still does."""
 
     SINCE = RecordOutputTests.SINCE
@@ -897,8 +902,9 @@ class ShippedPricingRecordOutputTests(CliTestCase):
         super().setUp()
         cost.PRICING_PATH.write_text(json.dumps({"models": shipped_models(), "usd_to_eur": 0.5}))
 
-    def test_no_note_for_the_5_5_models(self):
-        for model, eur in (("claude-opus-5-5", "2.00"), ("claude-sonnet-5-5", "1.00"),
+    def test_no_note_for_the_5_5_and_5_6_models(self):
+        for model, eur in (("claude-opus-5-6", "2.00"), ("claude-sonnet-5-6", "1.00"),
+                           ("claude-opus-5-5", "2.00"), ("claude-sonnet-5-5", "1.00"),
                            ("claude-haiku-5-5", "0.25")):
             with self.subTest(model=model):
                 out = self.record_run([
@@ -913,7 +919,7 @@ class ShippedPricingRecordOutputTests(CliTestCase):
             record("2026-07-25T10:00:00Z", "claude-sonnet-6", mid="m1", input_tokens=1_000_000),
         ])
         self.assertIn("NOTE: claude-sonnet-6 is not in pricing.json", out)
-        self.assertIn("latest known sonnet rate (claude-sonnet-5-5)", out)
+        self.assertIn("latest known sonnet rate (claude-sonnet-5-6)", out)
 
 
 class StoppedRunTests(CliTestCase):

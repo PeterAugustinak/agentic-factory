@@ -1,7 +1,7 @@
 {
-  "_comment": "PAF model pricing table — maintained by the factory, used by the cost-reporting helper. USD per 1,000,000 tokens. Every rate is listed per model exactly as the pricing page states it: cache rates are not a fixed multiple of input across models (cache read is 0.1x input on most models, 0.05x on Opus 5.5 and Sonnet 5.5, and 0.025x on Fable 5.2, Mythos 5.2, Fable 5.1 and Mythos 5.1). A model priced by prompt length carries 'prompt_tiers' instead of flat rates: an ordered list where each request is priced at the first tier whose 'max_prompt_tokens' is at least that request's prompt length (input + cache reads + cache writes); the last tier has no cap. Model keys MUST be dateless ('claude-haiku-4-5', never 'claude-haiku-4-5-20251001'): the helper strips a trailing -YYYYMMDD snapshot date before lookup, because pricing is per model and not per snapshot, so a dated key could never match.",
-  "_source": "https://platform.claude.com/docs/en/about-claude/pricing (model pricing, prompt caching and long context pricing sections), read 2026-11-13",
-  "_updated": "2026-11-13",
+  "_comment": "PAF model pricing table — maintained by the factory, used by the cost-reporting helper. USD per 1,000,000 tokens. Every rate is listed per model exactly as the pricing page states it: cache rates are not a fixed multiple of input across models (cache read is 0.1x input on most models, 0.05x on Opus 5.6, Opus 5.5, Sonnet 5.6 and Sonnet 5.5, and 0.025x on Fable 5.2, Mythos 5.2, Fable 5.1 and Mythos 5.1). A model priced by prompt length carries 'prompt_tiers' instead of flat rates: an ordered list where each request is priced at the first tier whose 'max_prompt_tokens' is at least that request's prompt length (input + cache reads + cache writes); the last tier has no cap. Model keys MUST be dateless ('claude-haiku-4-5', never 'claude-haiku-4-5-20251001'): the helper strips a trailing -YYYYMMDD snapshot date before lookup, because pricing is per model and not per snapshot, so a dated key could never match.",
+  "_source": "https://platform.claude.com/docs/en/about-claude/pricing (model pricing, prompt caching and long context pricing sections), read 2026-12-22",
+  "_updated": "2026-12-22",
   "currency": "USD",
   "unit_tokens": 1000000,
   "usd_to_eur": 0.92,
@@ -32,6 +32,13 @@
       "output": 5.00,
       "cache_write_5m": 1.25,
       "cache_write_1h": 2.00,
+      "cache_read": 0.10
+    },
+    "claude-sonnet-5-6": {
+      "input": 2.00,
+      "output": 10.00,
+      "cache_write_5m": 2.50,
+      "cache_write_1h": 4.00,
       "cache_read": 0.10
     },
     "claude-sonnet-5-5": {
@@ -68,6 +75,13 @@
       "cache_write_5m": 3.75,
       "cache_write_1h": 6.00,
       "cache_read": 0.30
+    },
+    "claude-opus-5-6": {
+      "input": 4.00,
+      "output": 20.00,
+      "cache_write_5m": 5.00,
+      "cache_write_1h": 8.00,
+      "cache_read": 0.20
     },
     "claude-opus-5-5": {
       "input": 4.00,
