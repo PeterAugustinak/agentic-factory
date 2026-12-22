@@ -5,6 +5,22 @@ All notable changes to PAF are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.47.0] - 2026-12-22
+
+### Added
+
+- `/paf:check-out` ticks the checkboxes in the issue's acceptance-criteria section once every
+  criterion is confirmed met, and leaves the rest of the issue text untouched. If ticking fails, the
+  run continues and the final output says why (#211).
+- The pricing table has exact rates for Opus 5.6 and Sonnet 5.6, so cost reports price runs on these
+  models correctly.
+
+### Fixed
+
+- A feature implemented in one git worktree and checked out in another keeps its state: the cost
+  total includes the implementation, `/paf:check-out` no longer repeats a review that already passed
+  on the same code, and no state files are left behind (#212).
+
 ## [0.46.0] - 2026-12-18
 
 ### Changed
